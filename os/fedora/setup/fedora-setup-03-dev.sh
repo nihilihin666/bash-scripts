@@ -15,7 +15,11 @@ readonly VSCODE_REPO_BASEURL="https://packages.microsoft.com/yumrepos/vscode"
 
 usage() {
   cat <<EOF
-Install Fedora development tools and Docker, with optional language and GUI tools.
+Install Fedora development tools, Jujutsu (jj), and Docker, with optional language and GUI tools.
+
+Jujutsu uses the unofficial aldantanneo/jj-vcs COPR repository if jj-cli is
+unavailable in enabled repositories. Existing projects and user configuration
+are left unchanged.
 
 Usage: $0 [--dry-run] [--help]
 
@@ -298,6 +302,26 @@ install_core_tools() {
 
   log "Installing Codex CLI"
   ensure_npm_global @openai/codex codex
+}
+
+install_jujutsu() {
+  if command -v jj >/dev/null 2>&1; then
+    log "Jujutsu already installed"
+    return
+  fi
+
+  log "Installing Jujutsu (jj)"
+  if ! is_pkg_available jj-cli; then
+    if dnf --version 2>/dev/null | head -n1 | grep -q '^dnf5 '; then
+      ensure_pkg dnf5-plugins
+    else
+      ensure_pkg dnf-plugins-core
+    fi
+    log "Enabling the unofficial aldantanneo/jj-vcs COPR repository"
+    dnf copr enable -y aldantanneo/jj-vcs
+  fi
+  ensure_pkg jj-cli
+  command -v jj >/dev/null 2>&1 || die "Jujutsu installation did not provide the jj command."
 }
 
 install_docker() {
@@ -665,6 +689,8 @@ Fedora developer setup dry-run for $ORIGINAL_USER; no commands will be executed.
 
 Would perform:
   - install core development tools, Node.js, npm, PostgreSQL client tools, and Redis
+  - install Jujutsu (jj); enable the unofficial aldantanneo/jj-vcs COPR repository if jj-cli is unavailable
+  - leave Jujutsu user configuration and existing projects unchanged
   - install Codex as $ORIGINAL_USER under $ORIGINAL_HOME/.local (never through root npm)
   - install and enable Docker
   - ask whether to add $ORIGINAL_USER to the root-equivalent docker group
@@ -682,6 +708,7 @@ PLAN
   trap 'exit 143' TERM
 
   install_core_tools
+  install_jujutsu
   install_docker
   install_go
   install_php_stack

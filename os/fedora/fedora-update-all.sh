@@ -15,6 +15,8 @@ ASSUME_YES=0
 SKIP_REBOOT_CHECK=0
 USER_FLATPAK_DIR=""
 LOCK_FILE="/run/lock/fedora-update-all.lock"
+MIN_FREE_PERCENT=10
+MIN_FREE_GB=10
 FAILED_OPERATIONS=()
 DECLINED_UPDATES=()
 REBOOT_MESSAGE=""
@@ -26,6 +28,7 @@ RESTART_CHECKS_COMPLETE=0
 usage() {
   cat <<HELP
 Update Fedora packages, Flatpak and Snap apps, and firmware; report restart needs.
+Updates require at least ${MIN_FREE_PERCENT}% and ${MIN_FREE_GB} GB available on / (1 GB = 1,000,000,000 bytes).
 
 Usage: $0 [--dry-run] [--yes] [--skip-reboot-check] [--user-flatpak-dir PATH]
 
@@ -109,6 +112,50 @@ log() {
 
 warn() {
   echo "[WARN] $*" >&2
+}
+
+check_disk_space() {
+  local output total available percent_bytes minimum_bytes missing space
+  local size_row='^[[:blank:]]*([1-9][0-9]*)[[:blank:]]+(0|-?[1-9][0-9]*)[[:blank:]]*$'
+  local unreadable="Update stopped: could not verify available space on /. Check 'df -h /' and rerun."
+
+  if ! output="$(LC_ALL=C df -B1 --output=size,avail -- /)" ||
+      [[ "$output" != *$'\n'* || ! "${output#*$'\n'}" =~ $size_row ]]; then
+    warn "$unreadable"
+    return 1
+  fi
+  total="${BASH_REMATCH[1]}"
+  available="${BASH_REMATCH[2]}"
+  # Require values representable as Bash integers before doing arithmetic.
+  if [[ "$total" != "$((total))" || "$available" != "$((available))" ]] ||
+      (( available > total )); then
+    warn "$unreadable"
+    return 1
+  fi
+  if (( available < 0 )); then
+    available=0
+  fi
+
+  # Round the required byte count up without multiplying the full capacity.
+  percent_bytes=$((total / 100))
+  percent_bytes=$((percent_bytes * MIN_FREE_PERCENT + (total % 100 * MIN_FREE_PERCENT + 99) / 100))
+  minimum_bytes=$((MIN_FREE_GB * 1000000000))
+  if (( available >= percent_bytes && available >= minimum_bytes )); then
+    return 0
+  fi
+
+  if (( available >= percent_bytes )); then
+    missing="the ${MIN_FREE_GB} GB minimum"
+  elif (( available >= minimum_bytes )); then
+    missing="the ${MIN_FREE_PERCENT}% minimum"
+  else
+    missing="both minimums (${MIN_FREE_PERCENT}% and ${MIN_FREE_GB} GB)"
+  fi
+  space="$(LC_ALL=C awk -v available="$available" -v total="$total" 'BEGIN {
+    printf "%.2f GB (%.2f%%)", int(available / 10000000) / 100, int(available / total * 10000) / 100
+  }')" || space="$available bytes"
+  warn "Update stopped: / has $space available, below $missing. Free space on / and rerun."
+  return 1
 }
 
 record_failure() {
@@ -513,6 +560,7 @@ main() {
 Fedora update dry-run; no update commands will be executed.
 
 Would perform:
+  - require at least ${MIN_FREE_PERCENT}% and ${MIN_FREE_GB} GB available on / before starting updates
   - dnf upgrade --refresh (interactive unless --yes is supplied)
   - query system Flatpak updates and ask before applying them
   - when run through sudo, query that user's Flatpak updates separately
@@ -529,6 +577,7 @@ PLAN
   fi
 
   acquire_lock
+  check_disk_space || return 1
   trap 'finalize_run "$?"' EXIT
   trap 'abort_run INT 130' INT
   trap 'abort_run TERM 143' TERM

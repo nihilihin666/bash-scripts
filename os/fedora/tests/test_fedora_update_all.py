@@ -13,6 +13,7 @@ import unittest
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "fedora-update-all.sh"
+DF_CALL = "df -B1 --output=size,avail -- /"
 
 MOCKS = r'''
 source "$1"
@@ -21,6 +22,12 @@ SUDO_USER=""
 require_fedora() { :; }
 require_root_unless_dry_run() { :; }
 acquire_lock() { printf 'lock\n' >> "$TRACE"; }
+df() {
+  printf 'df %s\n' "$*" >> "$TRACE"
+  [[ "$LC_ALL" == C && "$*" == '-B1 --output=size,avail -- /' ]] || return 99
+  printf '   1B-blocks       Avail\n%s\n' "${DF_ROW-200000000000   50000000000}"
+  return "${DF_RC:-0}"
+}
 has_cmd() {
   case "$1" in
     fwupdmgr) [[ ${HAVE_FWUPD:-1} == 1 ]] ;;
@@ -107,7 +114,7 @@ snap() {
 
 
 class FedoraUpdateTests(unittest.TestCase):
-    def run_script(self, setup="", args="--yes", expected=0, answers=""):
+    def run_script(self, setup="", args="--yes", expected=0, answers="", stderr_contains=()):
         with tempfile.TemporaryDirectory() as directory:
             trace = Path(directory) / "trace"
             trace.touch()
@@ -120,7 +127,53 @@ class FedoraUpdateTests(unittest.TestCase):
             )
             calls = trace.read_text().splitlines()
         self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+        for message in stderr_contains:
+            self.assertIn(message, result.stderr)
         return result.stdout + result.stderr, calls
+
+    def test_available_space_below_either_minimum_stops_updates(self):
+        cases = (
+            ("200000000000 18000000000", "18.00 GB (9.00%)", "the 10% minimum"),
+            ("50000000000 9000000000", "9.00 GB (18.00%)", "the 10 GB minimum"),
+            ("100000000000 9000000000", "9.00 GB (9.00%)", "both minimums (10% and 10 GB)"),
+            ("100000000000 -4096", "0.00 GB (0.00%)", "both minimums (10% and 10 GB)"),
+        )
+        for row, available, missing in cases:
+            with self.subTest(row=row):
+                output, calls = self.run_script(
+                    "DF_ROW=" + shlex.quote(row), expected=1,
+                    stderr_contains=(f"[WARN] Update stopped: / has {available} available, below {missing}.",
+                                     "Free space on / and rerun."))
+                self.assertEqual(calls, ["lock", DF_CALL])
+                self.assertNotIn("Update summary", output)
+
+    def test_exact_available_space_thresholds_allow_updates(self):
+        for row in ("200000000000 20000000000", "50000000000 10000000000",
+                    "100000000000 10000000000", "100000000001 10000000001"):
+            with self.subTest(row=row):
+                _, calls = self.run_script("DF_ROW=" + shlex.quote(row))
+                self.assertEqual(calls[:3], ["lock", DF_CALL, "dnf upgrade --refresh -y"])
+
+    def test_available_space_one_byte_short_stops_updates(self):
+        for row, missing in (("100000000001 10000000000", "the 10% minimum"),
+                             ("50000000000 9999999999", "the 10 GB minimum")):
+            with self.subTest(row=row):
+                _, calls = self.run_script(
+                    "DF_ROW=" + shlex.quote(row), expected=1,
+                    stderr_contains=(f"below {missing}.",))
+                self.assertEqual(calls, ["lock", DF_CALL])
+
+    def test_unverifiable_available_space_stops_updates(self):
+        setups = ["DF_RC=1"]
+        for row in ("", "200000000000 unknown", "0 0", "200000000000 300000000000",
+                    "18446744273709551616 50000000000", "200000000000 50000000000\n1 1"):
+            setups.append("DF_ROW=" + shlex.quote(row))
+        for setup in setups:
+            with self.subTest(setup=setup):
+                _, calls = self.run_script(
+                    setup, expected=1,
+                    stderr_contains=("[WARN] Update stopped: could not verify available space on /.",))
+                self.assertEqual(calls, ["lock", DF_CALL])
 
     def test_mixed_firmware_output_still_installs(self):
         output, calls = self.run_script()
@@ -219,7 +272,7 @@ class FedoraUpdateTests(unittest.TestCase):
 
     def test_dnf_failure_stops_remaining_stages_and_summarizes(self):
         output, calls = self.run_script("DNF_RC=1", expected=1)
-        self.assertEqual(calls, ["lock", "dnf upgrade --refresh -y",
+        self.assertEqual(calls, ["lock", DF_CALL, "dnf upgrade --refresh -y",
                                  "dnf needs-restarting --help",
                                  "dnf needs-restarting --reboothint",
                                  "fwupdmgr --help", "fwupdmgr get-devices --json"])
@@ -238,7 +291,7 @@ class FedoraUpdateTests(unittest.TestCase):
     def test_skip_reboot_check_preserves_dnf_failure(self):
         output, calls = self.run_script("DNF_RC=7", args="--skip-reboot-check --yes",
                                         expected=1)
-        self.assertEqual(calls, ["lock", "dnf upgrade --refresh -y"])
+        self.assertEqual(calls, ["lock", DF_CALL, "dnf upgrade --refresh -y"])
         self.assertIn("DNF package update (exit 7)", output)
         self.assertIn("1 failed operation(s)", output)
         self.assertIn("Package and firmware restart checks were skipped", output)
@@ -253,7 +306,7 @@ class FedoraUpdateTests(unittest.TestCase):
                 self.assertEqual(output.count("==> Update summary"), 1)
                 self.assertIn("exited unexpectedly", output)
                 self.assertIn("Restart requirements were not fully checked", output)
-                self.assertEqual(calls, ["lock", "dnf upgrade --refresh -y"])
+                self.assertEqual(calls, ["lock", DF_CALL, "dnf upgrade --refresh -y"])
 
     def test_valid_omitted_firmware_defaults(self):
         for device in ({}, {"UpdateState": 4}, {"Flags": []}):
@@ -319,9 +372,11 @@ runuser() {
                             if call.startswith("runuser ") and call.endswith("--user update -y"))
         self.assertLess(user_install, calls.index("fwupdmgr update --no-reboot-check --assume-yes"))
 
-    def test_dry_run_executes_no_update_or_lock_commands(self):
+    def test_dry_run_previews_space_check_without_running_commands(self):
         output, calls = self.run_script(args="--dry-run")
         self.assertEqual(calls, [])
+        self.assertLess(output.index("require at least 10% and 10 GB available on /"),
+                        output.index("dnf upgrade --refresh"))
         self.assertLess(output.index("query Snap updates"), output.index("query firmware updates last"))
         self.assertIn("without a reboot prompt", output)
         self.assertIn("check package and firmware restart requirements", output)
@@ -408,7 +463,7 @@ parse_firmware_restart_state() {{
             with self.subTest(signal=signal):
                 output, calls = self.run_script(
                     f'dnf() {{ kill -{signal} "$BASHPID"; }}', expected=status)
-                self.assertEqual(calls, ["lock"])
+                self.assertEqual(calls, ["lock", DF_CALL])
                 self.assertIn(f"interrupted by {signal}", output)
 
     def test_firmware_capability_flags_do_not_imply_pending_restart(self):
@@ -486,6 +541,7 @@ runuser() {
             with self.subTest(option=option):
                 output, calls = self.run_script(args=option)
                 self.assertEqual(calls, [])
+                self.assertIn("at least 10% and 10 GB available on /", output)
                 self.assertIn("[--skip-reboot-check]", output)
                 self.assertIn("Skip package and firmware restart checks.", output)
                 self.assertIn("full shutdown", output)
