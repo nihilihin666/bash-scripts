@@ -49,19 +49,51 @@ main requirements, not an exhaustive list of Linux utilities.
 | [test-bash-scripts.sh](test-bash-scripts.sh) | Discover Bash syntax, ShellCheck, and ordinary Python unittest checks recursively. Requires Bash, Python 3, and ShellCheck. | Normal user; terminal results, no installation or persistent report. Runtime exclusions use `.test-runner-ignore` markers. |
 | [update-bash-scripts.sh](update-bash-scripts.sh) | Download the latest default-branch version of this repository over public HTTPS. Requires Git and network access. | Normal user; updates this directory, without a GitHub login. Plain folder copies are backed up under `$HOME/bash-scripts-output/repository-backups/` before replacement. |
 | [os/dd.sh](os/dd.sh) | Write an ISO to a selected removable/USB whole disk; uses GNU/Linux disk tools. | Real writes require root and destroy target data. `--dry-run` previews without unmounting or writing. |
+| [os/maintenance.sh](os/maintenance.sh) | Report disk space, update age, firewall and system health, and clean selected caches on the system drive. | Run as the normal user. Report is the default. `--apply` cleans standard caches, and `--apply-all` adds T3 Code releases and Docker build cache. Fedora package-cache cleanup uses sudo. |
 | [other/danger/erase-all-data.sh](other/danger/erase-all-data.sh) | Verified overwrite of eligible native ATA/SATA HDDs; other devices receive manual guidance. Uses embedded Python and storage tools. | Root for inventory/erasure; help needs no root. Destructive; separate qualification requirements below. No persistent reports in the home output directory. |
 
 Fedora-specific scripts:
 
 | Script | Purpose | Privileges and changes |
 | --- | --- | --- |
-| [os/fedora/fedora-update-all.sh](os/fedora/fedora-update-all.sh) | Update dnf packages, available Flatpak/Snap installations, and firmware through fwupdmgr. | Root for real updates. Supports `--dry-run`. Use `--skip-reboot-check` to omit package and firmware restart checks. Some firmware updates require a full shutdown and power-on. The script never restarts the computer automatically. |
+| [os/fedora/fedora-update-all.sh](os/fedora/fedora-update-all.sh) | Update dnf packages, available Flatpak/Snap installations, and firmware through fwupdmgr. | Root for real updates. Requires at least 10% and 10 GB (10 billion bytes) available on `/`. If either minimum is missed, free space on `/` and rerun. Supports `--dry-run`. Use `--skip-reboot-check` to omit package and firmware restart checks. Some firmware updates require a full shutdown and power-on. The script never restarts the computer automatically. |
 | [os/fedora/setup/fedora-setup-01-base.sh](os/fedora/setup/fedora-setup-01-base.sh) | Install base packages, third-party repositories, applications, and shell tools. | Run through sudo from your normal account. Modifies system configuration and the invoking user's environment. Supports `--dry-run`. |
 | [os/fedora/setup/fedora-setup-02-kde-settings.sh](os/fedora/setup/fedora-setup-02-kde-settings.sh) | Configure Fedora KDE Plasma 6 Wayland preferences, with optional window/panel settings and Yakuake installation. | Logged-in desktop user, without sudo. Optional Yakuake installation uses sudo. Supports `--dry-run`. |
 | [os/fedora/setup/fedora-setup-02-xfce-settings.sh](os/fedora/setup/fedora-setup-02-xfce-settings.sh) | Configure XFCE preferences, keyboard/session behavior, and optional panel/background settings. | Logged-in desktop user with sudo available for system changes. Supports `--dry-run`; some keyboard behavior is X11-specific. |
-| [os/fedora/setup/fedora-setup-03-dev.sh](os/fedora/setup/fedora-setup-03-dev.sh) | Install Docker and development tools, with optional language and GUI tools. | Run through sudo from your normal account. Changes packages, repositories, and development configuration. Supports `--dry-run`. |
+| [os/fedora/setup/fedora-setup-03-dev.sh](os/fedora/setup/fedora-setup-03-dev.sh) | Install Docker, Jujutsu (jj), and development tools, with optional language and GUI tools. | Run through sudo from your normal account. Changes packages, repositories, and development configuration. Supports `--dry-run`. |
 
 ## Common examples
+
+Preview all maintenance actions or apply them after reviewing the plan.
+
+```bash
+./bash-scripts/os/maintenance.sh --dry-run --apply-all
+./bash-scripts/os/maintenance.sh --apply-all
+```
+
+The report warns below 10% available space and when the last recorded
+successful Fedora package upgrade was more than 72 hours ago. Bash, Python 3,
+GNU coreutils, and `findmnt` are required. Individual checks depend on the
+installed tools and permissions. Fedora with DNF5 supports package history
+and downloaded-package cleanup. Ubuntu and Arch-based systems use the
+portable checks and applicable user-cache cleanup.
+
+Use `--apply` for npm, Go, and Fedora package caches only. Add
+`--t3-releases` or `--docker-build-cache` to select either optional action
+individually. Go cleanup uses only build-cache flags and skips cache shards
+with unexpected contents. Fedora package cleanup skips staged offline updates.
+T3 Code cleanup requires Python 3.11 and `lsof`. It retains active and
+referenced releases plus one older extraction. Docker cleanup only targets
+unused build cache older than seven days on a verified local default builder.
+`--yes` skips the confirmation prompt and uses noninteractive sudo for
+system tasks. Journal and Flatpak information are report-only. The script does not
+perform updates, alter firewall rules, run scrubs, or remove personal files.
+
+The default firewall report lists status, active zones, and listeners without
+requesting protected zone rules. Add `--firewall-details` to read the full zone
+rules through terminal sudo. With `--apply` or `--apply-all`, the rule query and
+any selected Fedora package-cache cleanup share one sudo invocation. Dry runs
+preview the request without invoking sudo.
 
 Inspect images or preview resizing without installing missing tools:
 
@@ -170,6 +202,15 @@ Review the package lists and personal desktop preferences first. Start with
    want the development environment.
 
 Some settings require a new login or reboot. Read each script's summary.
+
+The developer setup installs Jujutsu's `jj-cli` package (command: `jj`) while
+keeping Git. If `jj` is already on PATH, it keeps that installation. Otherwise,
+it uses enabled repositories when `jj-cli` is available there, or enables the
+unofficial `aldantanneo/jj-vcs` COPR repository recommended by the
+[Jujutsu installation guide](https://docs.jj-vcs.dev/latest/install-and-setup/#fedora-linux).
+Package installations receive updates through DNF. Installation failures stop
+setup; rerun after resolving the reported package or repository error.
+The script does not configure your JJ identity or initialize existing projects.
 
 ## T3 Code launcher
 
