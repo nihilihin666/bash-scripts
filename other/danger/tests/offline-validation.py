@@ -79,8 +79,10 @@ class StorageFixture:
         self.swaps = []
         self.file_mounts = {}
         self.fstab = []
+        self.loops = []
         self.mutations = []
         self.media = 'HDD'
+        self.smart_identity = {}
         self.efi = None
         self.add_disk('sda', '8:0')
         self.add_disk('sdb', '8:16')
@@ -144,6 +146,8 @@ class StorageFixture:
                 return {'filesystems': [copy.deepcopy(self.file_mounts[destination])]}
         if args[0] == 'findmnt' and '--kernel' in args:
             return {'filesystems': copy.deepcopy(self.mounts)}
+        if args == ['losetup', '--json', '--list', '--output', 'NAME,BACK-FILE']:
+            return {'loopdevices': copy.deepcopy(self.loops)}
         raise AssertionError('Unexpected structured query: ' + repr(args))
 
     def command(self, args, **kwargs):
@@ -160,6 +164,7 @@ class StorageFixture:
             data = {'device': {'protocol': 'ATA'}, 'serial_number': row['serial'],
                     'rotation_rate': 7200 if self.media == 'HDD' else 0,
                     'user_capacity': {'bytes': row['size']}, 'smart_status': {'passed': True}}
+            data.update(self.smart_identity)
             return subprocess.CompletedProcess(args, 0, stdout=json.dumps(data), stderr='')
         if args[:2] == ['hdparm', '-I']:
             return subprocess.CompletedProcess(args, 0, stdout='Security:\n\tnot enabled\n\tnot locked\n'
@@ -241,6 +246,65 @@ class StorageFixture:
 
 
 class ProtectionWorkflowTests(unittest.TestCase):
+    def test_explicit_live_boot_protects_escaped_labels_and_dracut_legacy_root(self):
+        for cmdline, field, value in (
+                (r"root=live:CDLABEL=Fedora\x20Live other=don't", 'label', 'Fedora Live'),
+                ('rd.live.image=1 root=PARTLABEL="Fedora Live"', 'partlabel', 'Fedora Live'),
+                (r'root=live:/dev/disk/by-label/Fedora\x20Live', 'label', 'Fedora Live')):
+            with self.subTest(cmdline=cmdline):
+                fixture = StorageFixture()
+                fixture.mounts = [{'target': '/', 'source': 'tmpfs', 'fstype': 'tmpfs',
+                                   'maj:min': '0:20', 'options': 'rw'}]
+                fixture.files['/proc/cmdline'] = cmdline
+                fixture.rows[2][field] = value
+                fixture.resolved[r'/dev/disk/by-label/Fedora\x20Live'] = '/dev/sda1'
+                with fixture.active():
+                    graph = H.Graph()
+                    self.assertFalse(graph.blockers)
+                    self.assertTrue(graph.drive('sda')['protected'])
+                    self.assertEqual([row['kname'] for row in graph.candidates()], ['sdb'])
+
+    def test_escaped_label_with_two_physical_matches_still_blocks(self):
+        fixture = StorageFixture()
+        fixture.files['/proc/cmdline'] = r'root=live:CDLABEL=Fedora\x20Live'
+        fixture.rows[2]['label'] = 'Fedora Live'
+        fixture.rows[3]['label'] = r'Fedora\x20Live'
+        with fixture.active():
+            graph = H.Graph()
+            self.assertTrue(any('ambiguous physical media' in reason for reason in graph.blockers))
+            with self.assertRaises(H.Refusal):
+                H.revalidate(graph.drive('sdb'))
+
+    def test_deleted_system_loop_resolves_known_ram_and_disk_backings_only(self):
+        for backing, fstype, expect_disk, expect_block in (
+                ((0, 27), 'tmpfs', False, False),
+                ((8, 17), 'ext4', True, False),
+                ((0, 27), 'overlay', False, True),
+                ((0, 28), None, False, True)):
+            with self.subTest(backing=backing, fstype=fstype):
+                fixture = StorageFixture()
+                fixture.add_disk('loop0', '7:0')['type'] = 'loop'
+                fixture.loops = [{'name': '/dev/loop0', 'back-file': '/overlay (deleted)'}]
+                fixture.mounts.append(fixture.mount('/run/live-image', 'loop0'))
+                if fstype:
+                    fixture.mounts.append({'target': '/mnt/backing', 'fstype': fstype,
+                                           'maj:min': '%d:%d' % backing,
+                                           'source': '/dev/sdb1' if expect_disk else fstype})
+                original_stat = fixture.device_stat
+                def device_stat(path):
+                    if path == '/overlay (deleted)':
+                        raise FileNotFoundError(path)
+                    return original_stat(path)
+                data = H.struct.pack('=QQQ', os.makedev(*backing), 42, 0).ljust(
+                    H.LOOP_INFO64_SIZE, b'\0')
+                with patch.object(fixture, 'device_stat', side_effect=device_stat), fixture.active(), \
+                        patch.object(H, 'open_loop', return_value=contextlib.nullcontext(81)), \
+                        patch.object(H.fcntl, 'ioctl', return_value=data):
+                    graph = H.Graph()
+                    self.assertEqual(bool(graph.blockers), expect_block)
+                    self.assertEqual(bool(graph.drive('sdb')['protected']), expect_disk)
+                    self.assertFalse(fixture.mutations)
+
     def test_uefi_loader_and_live_image_on_different_drives_are_both_protected(self):
         fixture = StorageFixture()
         fixture.add_disk('sdc', '8:32')
@@ -531,6 +595,36 @@ class SwapCompatibilityTests(unittest.TestCase):
                 patch.object(H.sys, 'argv', ['script', '--check']), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(H.main(), 0)
 
+    def test_preflight_summarizes_without_prompts_or_preparation(self):
+        fixture = StorageFixture()
+        output = io.StringIO()
+        with fixture.active(), patch.object(H, 'no_core_dumps'), patch.object(H, 'namespace_check'), \
+                patch.object(H.shutil, 'which', return_value='/fixture/tool'), \
+                patch.object(H, 'ask') as ask, patch.object(H, 'Preparation') as prepare, \
+                patch.object(H.tempfile, 'mkdtemp') as workdir, \
+                patch.object(H.sys, 'argv', ['script', '--preflight']), contextlib.redirect_stdout(output):
+            self.assertEqual(H.main(), 0)
+            ask.assert_not_called()
+            prepare.assert_not_called()
+            workdir.assert_not_called()
+        self.assertIn('Preflight: /dev/sdb', output.getvalue())
+        self.assertIn('Potential report destinations:', output.getvalue())
+        self.assertFalse(fixture.mutations)
+
+    def test_native_ata_wwn_can_corroborate_identity_when_inventory_has_no_serial(self):
+        fixture = StorageFixture()
+        target = next(row for row in fixture.rows if row['kname'] == 'sdb')
+        target.update(serial='', wwn='0x5000001000000002')
+        fixture.smart_identity = {'serial_number': 'SMART-ONLY',
+                                  'wwn': {'naa': 5, 'oui': 1, 'id': 2}}
+        with fixture.active(), patch.object(H.shutil, 'which', return_value='/fixture/tool'):
+            graph = H.Graph()
+            self.assertTrue(H.inspection(graph.drive('sdb'), graph, verbose=False)['eligible'])
+            fixture.smart_identity['wwn']['id'] = 3
+            info = H.inspection(graph.drive('sdb'), graph, verbose=False)
+            self.assertFalse(info['eligible'])
+            self.assertTrue(any('does not corroborate' in reason for reason in info['reasons']))
+
     def test_swap_activated_after_selection_prevents_erasure(self):
         fixture = StorageFixture()
         with fixture.active():
@@ -606,7 +700,7 @@ class AutomountCompatibilityTests(unittest.TestCase):
 
 
 class SessionWorkflowTests(unittest.TestCase):
-    def session(self, answers, fixture=None, backend=None, prepare=None):
+    def session(self, answers, fixture=None, backend=None, prepare=None, save=None):
         fixture = fixture or StorageFixture()
         tty = io.StringIO(answers)
         output = io.StringIO()
@@ -626,6 +720,8 @@ class SessionWorkflowTests(unittest.TestCase):
             if prepare is not None:
                 preparation.return_value.__enter__.side_effect = prepare
             worker = stack.enter_context(patch.object(H, 'hdd_backend', side_effect=backend))
+            if save is not None:
+                stack.enter_context(patch.object(H, 'save_instructions', side_effect=save))
             with contextlib.redirect_stdout(output):
                 status = H.main()
             return status, worker.call_count, output.getvalue(), fixture.mutations
@@ -640,7 +736,25 @@ class SessionWorkflowTests(unittest.TestCase):
             self.assertEqual(status, 2)
             self.assertEqual(calls, 1)
             self.assertNotIn('All accessible sectors overwritten and verified.', output)
+            self.assertIn('SAVE UNAVAILABLE: /dev/sdb', output)
+            self.assertIn('synthetic write failure', output)
+            self.assertNotIn('Type SAVE', output)
             self.assertFalse(mutations)
+
+    def test_prewrite_failure_offers_actual_failure_report_and_retains_failure_status(self):
+        def fail(*args):
+            H.PHASE = 'pre-write checks'
+            raise H.Refusal('synthetic direct-I/O read failure')
+        saved = {}
+        def save(target, info, report, run_dir, filename):
+            saved.update(path=target['path'], report=report, filename=filename)
+        status, calls, output, mutations = self.session(
+            '1\nINSPECT\nERASE SERIAL-sdb\nq\n', backend=fail, save=save)
+        self.assertEqual((status, calls, mutations), (2, 1, []))
+        self.assertEqual((saved['path'], saved['filename']), ('/dev/sdb', H.FAILURE_NAME))
+        self.assertIn('Phase: pre-write checks', saved['report'])
+        self.assertIn('synthetic direct-I/O read failure', saved['report'])
+        self.assertIn('No overwrite was started.', output)
 
     def test_later_verified_result_does_not_hide_prior_failure(self):
         calls = []
@@ -924,6 +1038,28 @@ class PureSafetyTests(unittest.TestCase):
                 H.check_raw_users(drive(), [123])
             H.check_raw_users(drive(), [123, 456])
 
+    def test_missing_device_is_not_a_clear_raw_user_check(self):
+        result = subprocess.CompletedProcess([], 1, stdout='',
+                                            stderr='Specified filename /dev/sdb does not exist.\n')
+        with patch.object(H, 'need'), patch.object(H, 'run', return_value=result):
+            with self.assertRaisesRegex(H.Refusal, 'Raw-device user visibility is incomplete'):
+                H.check_raw_users(drive())
+
+    def test_monitor_scans_current_partitions_instead_of_overwritten_partition_paths(self):
+        target = drive()
+        target['parts'] = [{'path': '/dev/sdb1'}]
+        fresh = drive()
+        proc = SimpleNamespace(pid=99, returncode=0)
+        with patch.object(H, 'check_bound'), patch.object(H, 'progress'), \
+                patch.object(H, 'revalidate', return_value=(None, fresh)) as revalidate, \
+                patch.object(H, 'check_raw_users') as users, patch.object(H.time, 'sleep'), \
+                patch.object(H.os, 'lseek', return_value=target['size']), \
+                patch.object(proc, 'poll', create=True, side_effect=[None, None, 0]), \
+                contextlib.redirect_stdout(io.StringIO()):
+            H.monitor([proc], 999, target, SimpleNamespace(check=lambda: None), 'Overwrite')
+        revalidate.assert_called_once_with(target, require_idle=True, partitions=False)
+        users.assert_called_once_with(fresh, [os.getpid(), 99])
+
     def test_dirty_ntfs_refused_without_write_probe(self):
         def query(args, **kwargs):
             text = 'Volume Flags: 0x0001 DIRTY\nRestart state: DIRTY\n' if args[0] == 'ntfsinfo' else ''
@@ -941,12 +1077,48 @@ class PureSafetyTests(unittest.TestCase):
         with patch.object(H, 'need'), patch.object(H, 'run', side_effect=query):
             H.fs_clean('/synthetic/partition', 'ntfs')
 
+    def test_ntfs_requires_explicit_clean_or_empty_journal_evidence(self):
+        for output, allowed in (
+                ('File_Logfile Information\n\tNo restart page\n', True),
+                ('\tNo restart page\n', False),
+                ('', False),
+                ('File_Logfile Information\n\tNo restart page\n\tRestart state: DIRTY\n', False)):
+            def query(args, **kwargs):
+                self.assertNotIn('--readwrite', args)
+                text = 'Volume Flags: 0x0000\n' + output if args[0] == 'ntfsinfo' else ''
+                return subprocess.CompletedProcess(args, 0, stdout=text, stderr='')
+            with self.subTest(output=output), patch.object(H, 'need'), patch.object(H, 'run', side_effect=query):
+                if allowed:
+                    H.fs_clean('/synthetic/partition', 'ntfs')
+                else:
+                    with self.assertRaises(H.Refusal):
+                        H.fs_clean('/synthetic/partition', 'ntfs')
+
     def test_dirty_fat_refused_without_repairs(self):
         result = subprocess.CompletedProcess([], 0, stdout='Dirty bit is set', stderr='')
         with patch.object(H, 'need'), patch.object(H, 'run', return_value=result) as query:
             with self.assertRaises(H.Refusal):
                 H.fs_clean('/synthetic/partition', 'vfat')
             self.assertEqual(query.call_args[0][0], ['fsck.fat', '-n', '/synthetic/partition'])
+
+    def test_exfat_checks_main_boot_flags_before_accepting_readonly_fsck(self):
+        boot = bytearray(512)
+        boot[3:11] = b'EXFAT   '
+        boot[510:512] = b'\x55\xaa'
+        result = subprocess.CompletedProcess([], 0, stdout='volume: clean. directories 1, files 0', stderr='')
+        for flags in (0, 0x0002, 0x0004):
+            boot[106:108] = flags.to_bytes(2, 'little')
+            with self.subTest(flags=flags), patch.object(H, 'need'), \
+                    patch.object(H.os, 'pread', return_value=boot) as read, \
+                    patch.object(H, 'run', return_value=result) as check:
+                if flags:
+                    with self.assertRaisesRegex(H.Refusal, 'dirty volume or media failure'):
+                        H.fs_clean('/proc/self/fd/42', 'exfat', pass_fds=(42,))
+                    check.assert_not_called()
+                else:
+                    H.fs_clean('/proc/self/fd/42', 'exfat', pass_fds=(42,))
+                    self.assertEqual(check.call_args.args[0], ['fsck.exfat', '-n', '/proc/self/fd/42'])
+                read.assert_called_once_with(42, 512, 0)
 
     def test_existing_file_is_not_replaced(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1211,12 +1383,18 @@ class InstructionSavingWorkflowTests(unittest.TestCase):
             return subprocess.CompletedProcess(args, 0, stdout='', stderr='')
         def write(*args, **kwargs):
             self.assertNotIn(42, handles)
+            self.assertEqual(kwargs['filename'], H.FAILURE_NAME)
             events.append('write')
+            if failure == 'collision':
+                raise FileExistsError(H.FAILURE_NAME)
         def verify(*args, **kwargs):
+            self.assertEqual(kwargs['filename'], H.FAILURE_NAME)
             events.append('verify')
+            if failure == 'read-back':
+                raise H.Refusal('simulated read-back mismatch')
         with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
             patches = [(H, 'Preparation', Prep), (H, 'MountCleanup', lambda dest: contextlib.nullcontext()),
-                       (H, 'need', lambda *args: None), (H, 'say', lambda *args: None),
+                       (H, 'need', lambda *args: None),
                        (H, 'ask', lambda *args: 'SAVE'), (H, 'revalidate', revalidated),
                        (H, 'unmount_target', lambda *args: events.append('initial-unmount')),
                        (H, 'check_raw_users', lambda *args, **kwargs: events.append('users')),
@@ -1228,12 +1406,25 @@ class InstructionSavingWorkflowTests(unittest.TestCase):
                        (H.os.path, 'ismount', lambda *args: False), (H.fcntl, 'flock', lambda *args: None)]
             for owner, name, value in patches:
                 stack.enter_context(patch.object(owner, name, value))
-            if failure:
-                expected = H.Interrupted if failure == 'interrupt' else (H.Refusal, OSError)
-                with self.assertRaises(expected):
-                    H.save_instructions(target, info, 'complete instructions', directory)
-            else:
-                H.save_instructions(target, info, 'complete instructions', directory)
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                if failure:
+                    expected = H.Interrupted if failure == 'interrupt' else H.SaveFailure
+                    with self.assertRaises(expected) as result:
+                        H.save_instructions(target, info, 'complete instructions', directory,
+                                            filename=H.FAILURE_NAME)
+                    self.assertNotIn('SAVE OK:', output.getvalue())
+                    if failure == 'collision':
+                        self.assertIn('already exists', str(result.exception))
+                        self.assertFalse(result.exception.may_exist)
+                    if failure == 'read-back':
+                        self.assertIn('file read-back', str(result.exception))
+                        self.assertTrue(result.exception.may_exist)
+                else:
+                    H.save_instructions(target, info, 'complete instructions', directory,
+                                        filename=H.FAILURE_NAME)
+                    self.assertIn('SAVE OK: ' + H.FAILURE_NAME + ' at the root of /dev/sdb1',
+                                  output.getvalue())
             self.assertFalse(handles)
             self.assertFalse((Path(directory) / 'target-mount').exists())
         return events
@@ -1262,15 +1453,21 @@ class InstructionSavingWorkflowTests(unittest.TestCase):
         self.assertNotIn('write', events)
         self.assertIn('restore', events)
 
-    def test_unknown_save_metadata_reprints_complete_instructions(self):
+    def test_filename_collision_and_readback_failure_cannot_report_success(self):
+        self.assertNotIn('verify', self.exercise('collision'))
+        self.assertIn('verify', self.exercise('read-back'))
+
+    def test_failed_save_reports_stage_and_reprints_complete_instructions(self):
         target, info = drive(), {'stable': True, 'media': 'HDD'}
         with patch.object(H, 'instructions', return_value='complete instructions'), \
-                patch.object(H, 'ask', return_value='yes'), patch.object(H, 'say'), \
-                patch.object(H, 'save_instructions', side_effect=ValueError('ambiguous metadata')), \
+                patch.object(H, 'say') as say, \
+                patch.object(H, 'save_instructions',
+                             side_effect=H.SaveFailure('/dev/sdb1', 'read-back', 'mismatch', True)), \
                 patch.object(H, 'display_text') as display:
             H.manual(target, info, '/synthetic/ram')
             self.assertEqual(display.call_count, 2)
             self.assertEqual(display.call_args.args, ('complete instructions',))
+            self.assertTrue(any(call.args[0] == 'SAVE FAILED:' for call in say.call_args_list))
 
 
 class WorkerIntegrationTests(unittest.TestCase):
@@ -1310,8 +1507,9 @@ class WorkerIntegrationTests(unittest.TestCase):
     def isolated(self):
         with contextlib.ExitStack() as stack:
             for name in ('unmount_target', 'check_raw_users', 'check_bound',
-                         'revalidate', 'require_runtime_directory', 'progress'):
+                         'require_runtime_directory', 'progress'):
                 stack.enter_context(patch.object(H, name))
+            stack.enter_context(patch.object(H, 'revalidate', return_value=(None, self.target)))
             stack.enter_context(patch.object(H, 'exclusive_drive', self.file_handle))
             yield
 
