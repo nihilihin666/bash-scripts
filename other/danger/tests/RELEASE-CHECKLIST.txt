@@ -53,6 +53,13 @@ may be lost. Do not improvise destructive tests on a machine containing needed d
    - Test installed UEFI Linux: root/system/script storage and EFI loader storage
      must stay excluded even when they reside on different physical drives.
    - Test a UEFI loader and live image on different drives: protect both drives.
+   - Verify deleted and namespace-inaccessible loop backing files on the planned
+     live image. Exercise a confirmed tmpfs, nested squashfs on boot media,
+     disk-backed overlays, a pathname reused on another disk, and unknown or
+     conflicting backing identities. Unresolved devices must still block writes.
+   - Verify live-root labels with spaces, udev-escaped by-label paths, and
+     dracut's rd.live.image with a non-prefixed root reference. Conflicting
+     literal and decoded labels on different disks must block writes.
    - GPT/MBR partition-backed BootCurrent must resolve to exactly one inventoried
      partition. Duplicate, missing or unsupported identities must block writes.
    - ISO/CDROM-style, file-only chainloader and unknown BootCurrent layouts are
@@ -65,11 +72,17 @@ may be lost. Do not improvise destructive tests on a machine containing needed d
      uncertainty, hidden-capacity restriction or active storage holder.
    - Create known nonzero contents across its accessible range and partitions
      on the separate test machine; match drive label and all displayed identity.
+   - Test serial-less ATA inventory with a unique, corroborated SMART WWN, as
+     well as a mismatched WWN and a duplicate added after selection.
    - Run the complete interactive workflow, including both confirmations,
      preparation, overwrite, flush, full read-back and session restoration.
    - Independently check the entire accessible range after a successful result.
      Required wording: All accessible sectors overwritten and verified.
      No result may claim inaccessible/retired physical sectors were erased.
+   - Exercise current-partition raw-user checks after partition metadata is
+     overwritten. A disappeared path in the current inventory must refuse
+     rather than count as idle. Verify protection and raw users are checked
+     again before success is reported.
    - Send Ctrl+C during overwrite, and separately during verification. Workers
      must stop and be reaped; exit status must be 130; success must not appear.
      Verification cancellation must say overwrite completed, verification
@@ -80,7 +93,19 @@ may be lost. Do not improvise destructive tests on a machine containing needed d
 
 5. TXT saving on sacrificial targets
    - Exercise each planned filesystem: NTFS, vfat, ext2, ext3, ext4 and exFAT.
+   - Test NTFS with clean and empty journals on the supported tool versions.
+     Verify that versions that omit journal information explain the refusal.
+   - Exercise exFAT with the main boot sector dirty or media-failure flag set,
+     including a case where fsck.exfat -n otherwise reports a clean volume.
    - Check exact selected-target-only destination, complete text and read-back.
+   - Trigger pre-write and post-write failures. The pre-write path may offer
+     SAVE after identity and filesystem checks. The post-write path must
+     print the failure report and decline saving. Confirm that a saved report
+     does not change the failure exit status.
+   - Confirm that SAVE OK prints the filename and partition after verified
+     read-back and cleanup. SAVE FAILED must include the step and reason, with
+     the complete report on screen. Exercise collision, flush/read-back failure,
+     and cancellation after authorization.
    - Repeat with existing filename, malicious symlink/FIFO, full/read-only,
      damaged/dirty/hibernated/encrypted filesystems, external journal and an
      interrupted check/save. Never overwrite, repair, unlock or choose another
@@ -118,6 +143,12 @@ References used to review the journal/driver change:
    https://raw.githubusercontent.com/tytso/e2fsprogs/master/misc/dumpe2fs.c
    https://raw.githubusercontent.com/torvalds/linux/master/fs/ext4/super.c
 
+References used to review live boot, raw users and exFAT:
+   https://github.com/dracut-ng/dracut/blob/main/modules.d/70dmsquash-live/parse-dmsquash-live.sh
+   https://github.com/acg/psmisc/blob/master/src/fuser.c
+   https://learn.microsoft.com/en-us/windows/win32/fileio/exfat-specification
+   https://github.com/exfatprogs/exfatprogs/blob/master/fsck/fsck.c
+
 Swap compatibility and diagnostic qualification
    - /proc/swaps kernel octal escapes must decode exactly once, including a
      literal backslash followed by digits; malformed/deleted paths must refuse.
@@ -125,13 +156,16 @@ Swap compatibility and diagnostic qualification
      boot, active swap and script storage remain excluded.
    - --check must work without a tmpfs working directory; interactive operations
      still require trusted /run. It must not change swap, mounts or services.
+   - --preflight must list per-drive erase and report-save prospects and shared
+     blockers without prompting, writing, mounting or altering services.
    - On a system without udisks2 installed, establish a temporary runtime mask
      without attempting to stop a nonexistent unit; restore the mask on exit.
      Test an active service too, and verify it restarts after cleanup.
    - Capture command/exit status, mount/boot/swap entry, operation phase and
-     target identity in console errors. Do not create diagnostic report files.
+     target identity in console errors. Reports are written only after explicit
+     SAVE authorization on the selected, revalidated target.
    - With disk-backed swap enabled, session memory and tmpfs may reach disk.
-     The script promises no report files, not absence of all persistent traces.
+     A screen-only report does not imply absence of all persistent traces.
 
 References for swap compatibility review:
    https://fedoraproject.org/wiki/Changes/SwapOnZRAM

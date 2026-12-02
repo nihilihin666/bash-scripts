@@ -50,7 +50,7 @@ main requirements, not an exhaustive list of Linux utilities.
 | [update-bash-scripts.sh](update-bash-scripts.sh) | Download the latest default-branch version of this repository over public HTTPS. Requires Git and network access. | Normal user; updates this directory, without a GitHub login. Plain folder copies are backed up under `$HOME/bash-scripts-output/repository-backups/` before replacement. |
 | [os/dd.sh](os/dd.sh) | Write an ISO to a selected removable/USB whole disk; uses GNU/Linux disk tools. | Real writes require root and destroy target data. `--dry-run` previews without unmounting or writing. |
 | [os/maintenance.sh](os/maintenance.sh) | Report disk space, update age, firewall and system health, and clean selected caches on the system drive. | Run as the normal user. Report is the default. `--apply` cleans standard caches, and `--apply-all` adds T3 Code releases and Docker build cache. Fedora package-cache cleanup uses sudo. |
-| [other/danger/erase-all-data.sh](other/danger/erase-all-data.sh) | Verified overwrite of eligible native ATA/SATA HDDs; other devices receive manual guidance. Uses embedded Python and storage tools. | Root for inventory/erasure; help needs no root. Destructive; separate qualification requirements below. No persistent reports in the home output directory. |
+| [other/danger/erase-all-data.sh](other/danger/erase-all-data.sh) | Verified overwrite of eligible native ATA/SATA HDDs, read-only preflight, and optional reports on the selected drive. | Root for inventory, preflight, and erasure. Separate qualification requirements below. |
 
 Fedora-specific scripts:
 
@@ -239,6 +239,20 @@ and plan before confirming; `--dry-run` previews its choices.
 overwrite is restricted to eligible native ATA/SATA HDDs with resolved identity,
 usage, and boot/system protection. USB HDDs, SSD/NVMe hardware erasure, and
 unresolved boot/live-image layouts do not have qualified automatic backends.
+Use `sudo bash other/danger/erase-all-data.sh --preflight` from the repository root
+to see session blockers, per-drive erase eligibility, and potential report
+destinations. It may wake sleeping drives. Use `--check` for inventory and
+protection discovery alone.
+
+After an inspection refusal or a failure before any possible overwrite, the
+script can offer to save on a clean supported filesystem on the selected drive.
+Type `SAVE` after reviewing the displayed destination. `SAVE OK` prints the
+filename and partition after read-back and cleanup. `SAVE FAILED` gives the
+failed step and reason, and prints the full report again. `SAVE UNAVAILABLE`
+explains when the target cannot be written safely, including after a possible
+overwrite. Saving a report does not change the erase result. NTFS saving
+requires an `ntfsinfo` version that supplies verifiable journal status.
+
 Read its help, [review notes](other/danger/tests/REVIEW-NOTES.txt), and
 [release checklist](other/danger/tests/RELEASE-CHECKLIST.txt).
 

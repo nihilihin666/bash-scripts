@@ -1,6 +1,29 @@
-Swap compatibility and execution-gate review (2026-11-17)
+Drive detection and failure reporting review
 
 Implemented
+  Live boot discovery preserves udev escapes and recognizes dracut's explicit
+  rd.live.image with a plain root reference. Conflicting labels across drives
+  still block writes. Raw-user checks follow current partition paths during
+  overwrite and reject an absent device from the current inventory. Erasure
+  rechecks protection immediately before writing and before reporting success.
+  exFAT saving checks the main boot sector's dirty and media-failure flags
+  on the retained descriptor before relying on fsck.exfat -n.
+
+  --preflight summarizes automatic erase eligibility and potential report
+  destinations using read-only queries. Erase failures get a phase-specific
+  report. SAVE can write to a revalidated, clean filesystem on the selected
+  target before any possible overwrite. The CLI shows the filename after
+  verified save, or the failed step and whether an unverified file may exist.
+  NTFS accepts explicit empty-journal evidence from the supported ntfsinfo
+  output. Versions without journal diagnostics remain unsupported for saving.
+
+  Loop backing uses kernel filesystem and inode information. An inaccessible
+  path can be resolved when its kernel identity maps to a known RAM or
+  supported disk-backed mount. Native ATA HDD identity can be corroborated
+  by a unique matching SMART WWN when the inventory lacks a serial.
+
+Swap compatibility and execution-gate review (2026-11-17)
+
   Active swap is no longer a session-wide refusal. /proc/swaps is parsed using
   the kernel's exact octal escaping, preserving literal backslashes and unusual
   filenames. Every resolved physical swap backing is protected, including swap
@@ -11,7 +34,7 @@ Implemented
   /proc/config.gz: the driver compiles that attribute out without writeback.
   Permission failures and unresolved backing still block writes. Neither swapoff
   nor swap reconfiguration is performed. Session memory/tmpfs can reach swap;
-  no diagnostic report files are created.
+  diagnostic reports require explicit SAVE on the selected drive.
 
   Unmounted optional data entries in fstab no longer protect unrelated drives.
   Configured system/boot filesystems, active system mounts, active swap, boot
@@ -32,14 +55,10 @@ Implemented
   Library debug environment variables are cleared to avoid corrupting tool output.
 
 Larger outstanding issues (not bypassed)
-  1. Fedora live-image backing resolution. Some live layouts expose deleted or
-     namespace-inaccessible loop backing files, e.g. /overlay (deleted) or
-     /LiveOS/rootfs.img. The current path-based resolver refuses these layouts.
-     Supporting them needs an inode/device-based loop backing resolver, including
-     evidence that deleted writable overlays are actually RAM-backed and that
-     all persistent image backing is protected. Identifying the boot USB alone
-     does not establish the complete backing graph. This can remain a blocker
-     after the two reported swap errors are fixed.
+  1. Fedora live-image backing resolution. The new resolver still refuses
+     layouts where kernel backing identity cannot be tied to a known filesystem
+     and its physical ancestry. Qualify deleted overlays and nested live images
+     on the exact boot setup before relying on the expanded resolver.
 
   2. Boot topology. Installed legacy BIOS boot chains and UEFI CDROM/file-only
      or chainloaded BootCurrent entries remain unsupported when actual loader

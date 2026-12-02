@@ -13,6 +13,7 @@ umask 077
 usage() {
   printf '%s\n' "Usage: sudo bash \"$0\"" \
        "       sudo bash \"$0\" --check" \
+       "       sudo bash \"$0\" --preflight" \
        "       bash \"$0\" --help" '
 
 Interactive, one-drive-at-a-time zero overwrite of eligible physical ATA HDDs,
@@ -42,6 +43,9 @@ Success means ONLY: All accessible sectors overwritten and verified.
 Inaccessible/retired sectors may retain data. This is not physical-sector proof.
 
 --check     Read-only inventory and protection discovery; no erasure or mounting.
+--preflight Read-only per-drive eligibility queries; may wake sleeping drives.
+            No mounting, filesystem repair, reporting writes or service changes.
+            Returns 2 for a shared blocker or query error, 3 for manual-only drives.
 -h, --help  Show this help without examining storage.
 
 Required: Bash, Python >=3.9, util-linux (lsblk/findmnt/losetup).
@@ -68,11 +72,14 @@ Debian/Ubuntu:  python3 util-linux coreutils diffutils smartmontools hdparm
                 systemd procps psmisc efibootmgr e2fsprogs dosfstools exfatprogs ntfs-3g
 Install tools BEFORE the drive-processing session. No automatic installation.
 
-No persistent reports are created. Instructions can be saved only to the selected
-unprotected target, never to flash sticks or other drives. All temporary storage
+With explicit SAVE authorization, manual instructions or a pre-write failure
+report can be saved to a clean supported filesystem on the selected unprotected
+target. The CLI prints the filename and partition on success or the reason and
+full text on failure. After a possible overwrite, the report is printed only.
+Flash sticks and other drives are excluded. All temporary storage
 is verified tmpfs. Active swap is allowed; all physical swap backing is protected.
 Zram with writeback also protects its backing drive. Swap is never disabled.
-No report files are created, but memory/tmpfs contents may reach disk via swap.
+Memory/tmpfs contents may reach disk via swap.
 Keep power connected. Do not disconnect/reconnect devices during an operation.
 Ctrl+C cancels without a second confirmation. Interrupted drives are not cleared.
 Exit status: 0 normal completion/cancellation, 2 failure/refusal, 3 manual procedure
@@ -82,10 +89,10 @@ otherwise any manual-only result remains status 3. q and end-of-input agree.
 }
 case "${1:-}" in
   -h|--help) [[ $# == 1 ]] || { usage >&2; exit 2; }; usage; exit 0 ;;
-  ''|--check) [[ $# -le 1 ]] || { usage >&2; exit 2; } ;;
+  ''|--check|--preflight) [[ $# -le 1 ]] || { usage >&2; exit 2; } ;;
   *) usage >&2; exit 2 ;;
 esac
-if [[ ${1:-} != --check ]]; then
+if [[ -z ${1:-} ]]; then
   [[ -t 0 && -t 1 ]] || { printf 'Refused: interactive input and output required.\n' >&2; exit 2; }
   printf '%s\n' 'WARNING: this script can permanently erase every partition and all accessible data' \
     'on ONE selected drive. Selecting the wrong drive destroys data you intended to keep.'
@@ -133,6 +140,7 @@ import shlex
 import signal
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -148,7 +156,11 @@ if sys.version_info < (3, 9):
 BLKGETSIZE64 = 0x80081272
 BLKGETDISKSEQ = 0x80081280
 BLKSSZGET = 0x1268
+# Linux UAPI loop_info64 begins with backing filesystem device, inode and rdev.
+LOOP_GET_STATUS64 = 0x4C05
+LOOP_INFO64_SIZE = 232
 NAME = '00-steps-to-fully-clear-this-drive.txt'
+FAILURE_NAME = '00-drive-erasure-failure.txt'
 PHASE = 'inspection'
 WRITE_STARTED = False
 WRITE_FINISHED = False
@@ -168,11 +180,17 @@ PSEUDO = {'proc', 'sysfs', 'devtmpfs', 'devpts', 'tmpfs', 'ramfs', 'cgroup',
           'rpc_pipefs', 'selinuxfs', 'nsfs', 'autofs', 'fuse.portal',
           'fuse.gvfsd-fuse'}
 COLS = ('KNAME,PATH,MAJ:MIN,PKNAME,TYPE,MODEL,SERIAL,WWN,SIZE,ROTA,TRAN,RO,RM,'
-        'FSTYPE,LABEL,UUID,PARTUUID,MOUNTPOINTS,LOG-SEC,PHY-SEC,START')
+        'FSTYPE,LABEL,UUID,PARTUUID,PARTLABEL,MOUNTPOINTS,LOG-SEC,PHY-SEC,START')
 
 
 class Refusal(Exception):
     pass
+
+
+class SaveFailure(Refusal):
+    def __init__(self, path, stage, error, may_exist):
+        super().__init__('%s during %s: %s' % (path, stage, error))
+        self.may_exist = may_exist
 
 
 class Interrupted(BaseException):
@@ -316,6 +334,35 @@ def number_of(path):
     return '%d:%d' % (os.major(info.st_rdev), os.minor(info.st_rdev))
 
 
+def kernel_cmdline():
+    # Kernel arguments use double quotes and literal backslashes. In
+    # particular, do not consume udev's \xNN escapes as shell escapes.
+    lexer = shlex.shlex(text_file('/proc/cmdline'), posix=True)
+    lexer.quotes = '"'
+    lexer.escape = lexer.commenters = ''
+    lexer.whitespace_split = True
+    try:
+        return list(lexer)
+    except ValueError as exc:
+        raise Refusal('Cannot parse /proc/cmdline: ' + str(exc)) from exc
+
+
+@contextlib.contextmanager
+def open_loop(path, number):
+    fd = None
+    try:
+        with defer_signals():
+            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
+        info = os.fstat(fd)
+        if (not stat.S_ISBLK(info.st_mode) or
+                '%d:%d' % (os.major(info.st_rdev), os.minor(info.st_rdev)) != number):
+            raise Refusal('Loop handle does not match inventory: ' + path)
+        yield fd
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
 def swap_paths():
     # Kernel swap_show() octal-escapes space, tab, newline and backslash.
     # Read that interface directly rather than util-linux presentation output.
@@ -412,7 +459,6 @@ def failure_details(exc):
     if CURRENT_TARGET is not None:
         say('Diagnostic target:', CURRENT_TARGET.get('path'), '| serial=', CURRENT_TARGET.get('serial'),
             '| major:minor=', CURRENT_TARGET.get('maj:min'), '| diskseq=', CURRENT_TARGET.get('diskseq'))
-    say('Details are printed only; no diagnostic report was saved.')
 
 
 class Graph:
@@ -428,6 +474,8 @@ class Graph:
                 raise Refusal('Conflicting block-device inventory')
             self.rows[name] = row
         self.by_number = {r['maj:min']: r['kname'] for r in self.rows.values()}
+        if len(self.by_number) != len(self.rows):
+            raise Refusal('Multiple kernel names share a device number in the block inventory')
         self.mounts = list(flatten(run_json(['findmnt', '--json', '--kernel',
                             '--output', 'TARGET,SOURCE,FSTYPE,MAJ:MIN,OPTIONS'])['filesystems']))
         self.loops = None
@@ -547,24 +595,64 @@ class Graph:
                 result |= self.block_storage(slave.name, seen)
             return result
         if row['type'] == 'loop':
-            if self.loops is None:
-                self.loops = run_json(['losetup', '--json', '--list', '--output',
-                                      'NAME,BACK-FILE'])['loopdevices']
-            matches = [r for r in self.loops if r['name'] == row['path']]
-            if len(matches) != 1:
-                raise Refusal('Loop backing file cannot be identified: ' + name)
-            backing = matches[0].get('back-file', '')
-            if not backing.startswith('/') or backing.endswith(' (deleted)'):
-                raise Refusal('Loop %s has inaccessible/ambiguous backing file %r. '
-                              'This live-image layout needs backing-device resolution; '
-                              'its system storage cannot safely be guessed' % (name, backing))
-            return self.path_storage(backing, seen)
+            return self.loop_storage(row, seen)
         if row['type'] == 'disk':
             return {name}
         if row['type'] == 'rom':
             # Optical media cannot be a selectable/writable drive here.
             return set()
         raise Refusal('Unknown physical ancestry: ' + name)
+
+    def loop_storage(self, row, seen):
+        if self.loops is None:
+            self.loops = run_json(['losetup', '--json', '--list', '--output',
+                                  'NAME,BACK-FILE'])['loopdevices']
+        path = row['path']
+        matches = [r for r in self.loops if r['name'] == path]
+        if len(matches) != 1:
+            raise Refusal('Loop backing inventory for %s matched %d entries' % (path, len(matches)))
+        backing = matches[0].get('back-file') or ''
+        try:
+            with open_loop(path, row['maj:min']) as fd:
+                data = fcntl.ioctl(fd, LOOP_GET_STATUS64, bytes(LOOP_INFO64_SIZE))
+        except OSError as exc:
+            raise Refusal('Cannot read kernel loop backing identity for %s: %s' % (path, exc)) from exc
+        device, inode, raw_device = struct.unpack_from('=QQQ', data)
+        if raw_device:
+            number = '%d:%d' % (os.major(raw_device), os.minor(raw_device))
+            if number not in self.by_number:
+                raise Refusal('Loop %s backing block device %s is absent from inventory' % (path, number))
+            return self.block_storage(self.by_number[number], seen)
+        number = '%d:%d' % (os.major(device), os.minor(device))
+        if not device or not inode:
+            raise Refusal('Loop %s has no kernel backing filesystem/inode identity' % path)
+        if backing.startswith('/'):
+            try:
+                observed = os.stat(backing)
+            except FileNotFoundError:
+                pass
+            else:
+                if (stat.S_ISREG(observed.st_mode) and observed.st_ino == inode and
+                        observed.st_dev == device):
+                    mount = self.path_mount(os.path.realpath(backing))
+                    if mount['maj:min'] == number:
+                        return self.mount_storage(mount, seen)
+                    if mount['fstype'] == 'overlay':
+                        return self.mount_storage(mount, seen)
+                    raise Refusal('Loop %s backing path %r changed mount identity' % (path, backing))
+        # A deleted or namespace-inaccessible file can still be attributed to
+        # a known filesystem. Never infer RAM backing from a pathname.
+        mounts = [mount for mount in self.mounts if mount['maj:min'] == number]
+        if mounts:
+            filesystems = {mount['fstype'] for mount in mounts}
+            if len(filesystems) == 1 and filesystems <= {'tmpfs', 'ramfs'} and os.major(device) == 0:
+                return set()
+            if (len(filesystems) == 1 and number in self.by_number and
+                    filesystems <= {'squashfs', 'iso9660', 'udf', 'ext2', 'ext3',
+                                    'ext4', 'xfs', 'vfat', 'exfat'}):
+                return self.block_storage(self.by_number[number], seen)
+        raise Refusal('Loop %s backing %r (filesystem %s, inode %s) could not be resolved' %
+                      (path, backing, number, inode))
 
     def mount_storage(self, mount, seen=None):
         seen = set() if seen is None else set(seen)
@@ -656,24 +744,36 @@ class Graph:
         # Loading an image into RAM or moving the script must not erase the
         # relationship to its original live medium. Resolve explicit live-root
         # references independently of currently mounted filesystem ancestry.
-        cmdline = shlex.split(text_file('/proc/cmdline'))
+        cmdline = kernel_cmdline()
+        dracut_live = any(arg in {'rd.live.image', 'rd.live.image=1'} for arg in cmdline)
         live_mode = any(arg.startswith('root=live:') or arg in
                         {'boot=live', 'rd.live.image', 'rd.live.image=1',
                          'rd.live.ram', 'rd.live.ram=1'} for arg in cmdline)
         for arg in cmdline:
-            if not arg.startswith('root=live:'):
+            if not arg.startswith('root=live:') and not (dracut_live and arg.startswith('root=')):
                 continue
-            source = arg[len('root=live:'):]
+            source = arg[len('root='):].removeprefix('live:')
             try:
-                keys = {'UUID': 'uuid', 'LABEL': 'label', 'CDLABEL': 'label', 'PARTUUID': 'partuuid'}
+                keys = {'UUID': 'uuid', 'LABEL': 'label', 'CDLABEL': 'label',
+                        'PARTUUID': 'partuuid', 'PARTLABEL': 'partlabel'}
                 key, separator, value = source.partition('=')
-                if separator and key in keys:
-                    matches = [r for r in self.rows.values() if r.get(keys[key]) == value]
+                if separator and key in keys and value:
+                    values = {value}
+                    if key in {'LABEL', 'CDLABEL', 'PARTLABEL'}:
+                        decoded = re.sub(rb'\\x([0-9A-Fa-f]{2})',
+                                         lambda m: bytes.fromhex(m[1].decode('ascii')),
+                                         os.fsencode(value))
+                        if b'\0' not in decoded:
+                            values.add(os.fsdecode(decoded))
+                    matches = [r for r in self.rows.values() if r.get(keys[key]) in values]
                     if not matches:
                         raise Refusal('Original live boot medium is missing/unresolved')
                     names = set()
                     for row in matches:
-                        names |= self.block_storage(row['kname'])
+                        backing = self.block_storage(row['kname'])
+                        if not backing:
+                            raise Refusal('Live boot identifier matched a device without resolved physical backing')
+                        names |= backing
                     if len(names) != 1:
                         raise Refusal('Live boot identifier resolves to ambiguous physical media')
                 elif source.startswith('/dev/'):
@@ -688,7 +788,7 @@ class Graph:
                 self.protect_names(names, 'original live boot medium from kernel command line')
                 self.live_media_known = self.boot_known = True
             except (Refusal, OSError) as exc:
-                self.blockers.append(str(exc))
+                self.blockers.append('Live boot reference %r: %s' % (source, exc))
         if live_mode and not self.live_media_known and not self.root_names:
             self.blockers.append('RAM-loaded live image has no resolved original boot medium')
         # Resolve configured system filesystems, including unmounted boot/EFI.
@@ -840,6 +940,26 @@ def fingerprint(row, partitions=True):
     return value
 
 
+def unique_identifiers(row, graph):
+    disks = [r for r in graph.rows.values() if r['type'] == 'disk']
+    serial = (row.get('serial') or '').strip()
+    wwn = (row.get('wwn') or '').strip().lower().removeprefix('0x')
+    return (bool(serial and sum((r.get('serial') or '').strip() == serial for r in disks) == 1),
+            bool(wwn and sum((r.get('wwn') or '').strip().lower().removeprefix('0x') == wwn
+                             for r in disks) == 1))
+
+
+def smart_ata_wwn(smart):
+    fields = smart.get('wwn')
+    if not isinstance(fields, dict):
+        return None
+    parts = [fields.get(key) for key in ('naa', 'oui', 'id')]
+    if not all(type(value) is int and 0 <= value < 1 << bits
+               for value, bits in zip(parts, (4, 24, 36))):
+        return None
+    return '%x%06x%09x' % tuple(parts)
+
+
 def revalidate(target, require_idle=False, partitions=True):
     graph = Graph()
     if graph.blockers:
@@ -854,6 +974,8 @@ def revalidate(target, require_idle=False, partitions=True):
                    for key in before if before[key] != after[key]}
         raise Refusal('Identity, capacity or topology changed for %s; inspect and confirm again. Changes: %r' %
                       (target['path'], changed))
+    if not any(unique_identifiers(fresh, graph)):
+        raise Refusal('Target no longer has a unique serial or WWN: ' + target['path'])
     if any(fresh['holders'].values()):
         raise Refusal('Target has active storage holders: ' + str(fresh['holders']))
     if require_idle and graph.target_mounts(fresh):
@@ -878,11 +1000,11 @@ def describe(row):
         say('  Filesystem:', part['path'], part.get('fstype'), '| label:', part.get('label'), '| mounts:', part.get('mountpoints'))
 
 
-def inventory(graph):
+def inventory(graph, selecting=True):
     say('')
     say('Active swap entries:', graph.swaps or '(none resolved)', '| unresolved backing blocks writes')
     if graph.swaps:
-        say('Swap remains enabled. Session memory and tmpfs may be written to swap; no report file is created.')
+        say('Swap remains enabled. Session memory and tmpfs may be written to swap.')
     say('Protected drives (never selectable):')
     for name in sorted(graph.protected):
         if graph.rows[name]['type'] == 'disk':
@@ -897,7 +1019,7 @@ def inventory(graph):
             say(' ', blocker)
         say('Inspection/manual instructions remain available for unprotected candidates.')
     say('')
-    say('Select one physical drive:')
+    say('Select one physical drive:' if selecting else 'Unprotected drives:')
     candidates = graph.candidates()
     for i, row in enumerate(candidates, 1):
         say('[%d]' % i)
@@ -907,7 +1029,9 @@ def inventory(graph):
     return candidates
 
 
-def inspection(target, graph):
+def inspection(target, graph, verbose=True):
+    show = say if verbose else lambda *values: None
+    show_text = display_text if verbose else lambda value: None
     info = {'reasons': list(graph.blockers), 'smart': None, 'ata': '', 'hpa': '',
             'dco': '', 'media': 'unknown', 'eligible': False, 'stable': False,
             'media_identity': False}
@@ -932,33 +1056,32 @@ def inspection(target, graph):
     physical = int(target.get('phy-sec') or 0)
     if sector not in (512, 1024, 2048, 4096) or physical < sector or physical > 4096 or physical & (physical - 1) or size <= 0 or size % sector:
         info['reasons'].append('Unsupported/ambiguous capacity or sector alignment')
-    serial, wwn = target.get('serial'), target.get('wwn')
-    disks = [r for r in graph.rows.values() if r['type'] == 'disk']
-    unique_serial = bool(serial and sum(r.get('serial') == serial for r in disks) == 1)
-    unique_wwn = bool(wwn and sum(r.get('wwn') == wwn for r in disks) == 1)
+    serial = (target.get('serial') or '').strip()
+    unique_serial, unique_wwn = unique_identifiers(target, graph)
     info['stable'] = unique_serial or unique_wwn
     info['unique_serial'] = unique_serial
     if not info['stable']:
         info['reasons'].append('No unique serial or WWN; identity remains ambiguous')
-    say('')
-    say('Read-only health/capability inspection (may wake a sleeping drive):')
+    show('')
+    show('Read-only health/capability inspection (may wake a sleeping drive):')
     if shutil.which('smartctl'):
         result = run(['smartctl', '--json', '--all', target['path']], timeout=60, check=False)
         try:
             smart = json.loads(result.stdout)
-            info['smart'] = smart
+            if not isinstance(smart, dict):
+                raise ValueError('SMART JSON must be an object')
             for key in ('model_name', 'serial_number', 'firmware_version', 'rotation_rate',
                         'user_capacity', 'smart_status', 'temperature', 'power_on_time',
                         'nvme_smart_health_information_log', 'ata_security',
                         'ata_smart_data'):
                 if key in smart:
-                    say(' ', key + ':', smart[key])
+                    show(' ', key + ':', smart[key])
             table = smart.get('ata_smart_attributes', {}).get('table', [])
             for attr in table:
                 if attr.get('id') in (5, 9, 187, 188, 194, 197, 198, 199, 202, 231, 233):
-                    say('  SMART attribute:', attr.get('name'), attr.get('raw'), '| failing:', attr.get('when_failed'))
+                    show('  SMART attribute:', attr.get('name'), attr.get('raw'), '| failing:', attr.get('when_failed'))
             if smart.get('ata_smart_error_log'):
-                say('  ATA error history:', smart['ata_smart_error_log'])
+                show('  ATA error history:', smart['ata_smart_error_log'])
             rotation = smart.get('rotation_rate')
             protocol = smart.get('device', {}).get('protocol')
             if protocol == 'ATA' and isinstance(rotation, int) and 3600 <= rotation <= 20000:
@@ -966,13 +1089,19 @@ def inspection(target, graph):
             elif protocol == 'NVMe' or (protocol == 'ATA' and rotation == 0):
                 info['media'] = 'SSD'
             if result.returncode & 7:
-                info['reasons'].append('SMART identification/transport queries failed')
-            if smart.get('serial_number', '').strip() != (serial or '').strip():
-                info['reasons'].append('SMART and inventory serial identity disagree')
+                info['reasons'].append('SMART identification/transport queries failed (status %d): %s' %
+                                       (result.returncode, result.stderr.strip()[-500:]))
+            smart_serial = smart.get('serial_number', '').strip()
+            if serial:
+                if smart_serial != serial:
+                    info['reasons'].append('SMART and inventory serial identity disagree')
+            elif info['media'] == 'HDD' and target.get('tran') in {'ata', 'sata'}:
+                wwn = (target.get('wwn') or '').strip().lower().removeprefix('0x')
+                if not unique_wwn or smart_ata_wwn(smart) != wwn:
+                    info['reasons'].append('Missing inventory serial and SMART does not corroborate a unique ATA WWN')
             if smart.get('user_capacity', {}).get('bytes') != size:
                 info['reasons'].append('SMART and kernel capacities disagree')
-            info['media_identity'] = bool(serial and
-                smart.get('serial_number', '').strip() == serial.strip() and
+            info['media_identity'] = bool(serial and smart_serial == serial and
                 smart.get('user_capacity', {}).get('bytes') == size and
                 not result.returncode & 7)
             if smart.get('smart_status', {}).get('passed') is not True:
@@ -980,9 +1109,13 @@ def inspection(target, graph):
             for attr in table:
                 if attr.get('id') in (197, 198) and attr.get('raw', {}).get('value', 0) != 0:
                     info['reasons'].append('Pending/uncorrectable sectors: do not release without reliable sanitization')
+            info['smart'] = smart
         except (ValueError, TypeError, AttributeError) as exc:
-            info['reasons'].append('SMART structured information could not be interpreted')
-            say('  SMART detail unavailable:', exc)
+            info['media'] = 'unknown'
+            info['media_identity'] = False
+            info['reasons'].append('SMART structured information could not be interpreted (status %d): %s' %
+                                   (result.returncode, result.stderr.strip()[-500:] or str(exc)))
+            show('  SMART detail unavailable:', exc)
     else:
         info['reasons'].append('smartctl is missing (install smartmontools)')
     if info['media'] != 'HDD':
@@ -990,7 +1123,7 @@ def inspection(target, graph):
     if info['media'] == 'HDD' and shutil.which('hdparm'):
         ident = run(['hdparm', '-I', target['path']], timeout=60, check=False)
         info['ata'] = ident.stdout
-        display_text(ident.stdout + ident.stderr)
+        show_text(ident.stdout + ident.stderr)
         rate = re.search(r'Nominal Media Rotation Rate:\s*(\d+)', ident.stdout)
         if ident.returncode or not rate or int(rate[1]) != info['smart'].get('rotation_rate'):
             info['reasons'].append('ATA identification does not corroborate the HDD rotation rate')
@@ -1005,14 +1138,14 @@ def inspection(target, graph):
             # logical overwrite. Never unlock/unfreeze it or submit secure erase.
         hpa = run(['hdparm', '-N', target['path']], timeout=60, check=False)
         info['hpa'] = hpa.stdout
-        display_text(hpa.stdout + hpa.stderr)
+        show_text(hpa.stdout + hpa.stderr)
         counts = re.search(r'max sectors\s*=\s*(\d+)\s*/\s*(\d+)', hpa.stdout)
         if hpa.returncode or not counts or int(counts[1]) != int(counts[2]) or int(counts[1]) * sector != size:
             info['reasons'].append('Native capacity/HPA coverage is restricted or unknown')
         if re.search(r'Device Configuration Overlay', ident.stdout, re.I):
             dco = run(['hdparm', '--dco-identify', target['path']], timeout=60, check=False)
             info['dco'] = dco.stdout
-            display_text(dco.stdout + dco.stderr)
+            show_text(dco.stdout + dco.stderr)
             count = re.search(r'Real max sectors:\s*(\d+)', dco.stdout, re.I)
             if dco.returncode or 'DCO Checksum verified.' not in dco.stdout or not count or int(count[1]) * sector != size:
                 info['reasons'].append('DCO capacity coverage is restricted or unknown')
@@ -1025,37 +1158,40 @@ def inspection(target, graph):
     elif info['smart'] and info['smart'].get('device', {}).get('protocol') == 'ATA' and shutil.which('hdparm'):
         ident = run(['hdparm', '-I', target['path']], timeout=60, check=False)
         info['ata'] = ident.stdout
-        display_text(ident.stdout + ident.stderr)
+        show_text(ident.stdout + ident.stderr)
     if info['smart'] and info['smart'].get('device', {}).get('protocol') == 'NVMe' and shutil.which('nvme'):
         version = run(['nvme', '--version'], check=False).stdout
         major = re.search(r'\bversion\s+(\d+)', version, re.I)
         commands = [['nvme', 'id', 'ctrl'], ['nvme', 'log', 'sanitize']] if major and int(major[1]) >= 3 else [['nvme', 'id-ctrl'], ['nvme', 'sanitize-log']]
         for command in commands:
             result = run(command + [target['path'], '--output-format=json'], check=False)
-            say('Read-only NVMe query:', ' '.join(command), '| exit:', result.returncode)
-            display_text(result.stdout + result.stderr)
-        say('NVMe hardware operations remain manual; controller/subsystem scope must be resolved separately.')
+            show('Read-only NVMe query:', ' '.join(command), '| exit:', result.returncode)
+            show_text(result.stdout + result.stderr)
+        show('NVMe hardware operations remain manual; controller/subsystem scope must be resolved separately.')
     for tool in ('dd', 'cmp', 'systemctl', 'systemd-inhibit', 'pgrep', 'fuser', 'umount'):
         if not shutil.which(tool):
             info['reasons'].append('Required HDD backend tool missing: ' + tool)
     for tool in ('dd', 'cmp'):
         if shutil.which(tool) and 'GNU' not in run([tool, '--version'], check=False).stdout:
             info['reasons'].append('GNU ' + tool + ' is required for exact-range semantics')
-    fresh = Graph().drive(target['kname'])
-    if fingerprint(fresh) != fingerprint(target):
-        raise Refusal('Device identity or topology changed during inspection; refresh required')
+    fresh_graph = Graph()
+    fresh = fresh_graph.drive(target['kname'])
+    if (fingerprint(fresh) != fingerprint(target) or fresh['protected'] or
+            fresh_graph.blockers != graph.blockers or
+            unique_identifiers(fresh, fresh_graph) != (unique_serial, unique_wwn)):
+        raise Refusal('Device identity, topology or protection changed during inspection; refresh required')
     info['reasons'] = sorted(set(info['reasons']))
     info['eligible'] = not info['reasons']
-    say('')
-    say('Storage type:', info['media'])
-    say('Health information describes drive condition; it is not erasure evidence.')
+    show('')
+    show('Storage type:', info['media'])
+    show('Health information describes drive condition; it is not erasure evidence.')
     if info['eligible']:
-        say('Recommendation: whole-device zero overwrite plus full direct-I/O read-back verification.')
-        say('Coverage: accessible logical sectors only. Retired/inaccessible physical sectors may retain data.')
+        show('Recommendation: whole-device zero overwrite plus full direct-I/O read-back verification.')
+        show('Coverage: accessible logical sectors only. Retired/inaccessible physical sectors may retain data.')
     else:
-        say('Recommendation: manual procedure required.')
+        show('Recommendation: manual procedure required.')
         for reason in info['reasons']:
-            say(' ', reason)
+            show(' ', reason)
     return info
 
 
@@ -1064,7 +1200,7 @@ def method_fingerprint(info):
     return {'media': info['media'], 'stable': info['stable'],
             'unique_serial': info['unique_serial'],
             'identity': {key: smart.get(key) for key in
-                         ('model_name', 'serial_number', 'firmware_version',
+                         ('model_name', 'serial_number', 'wwn', 'firmware_version',
                           'rotation_rate', 'user_capacity', 'ata_security')},
             'ata': info['ata'], 'hpa': info['hpa'], 'dco': info['dco']}
 
@@ -1134,6 +1270,7 @@ class Preparation:
         self.mask_inode = None
         self.restart = False
         self.inhibitor = None
+        self.cleanup_failed = False
 
     def __enter__(self):
         try:
@@ -1142,7 +1279,7 @@ class Preparation:
             with defer_signals():
                 self.inhibitor = subprocess.Popen([
                     'systemd-inhibit', '--what=sleep:idle', '--mode=block',
-                    '--who=erase-all-data', '--why=Drive erase or instruction save in progress',
+                    '--who=erase-all-data', '--why=Drive erase or report save in progress',
                     'sh', '-c', 'printf "READY\\n"; exec sleep infinity'],
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
                 register_process(self.inhibitor)
@@ -1234,6 +1371,7 @@ class Preparation:
         self.inhibitor = None
         for error in errors:
             say('Cleanup failure:', error)
+        self.cleanup_failed = bool(errors)
         return errors
 
     def __exit__(self, kind, _value, _trace):
@@ -1275,7 +1413,8 @@ def check_raw_users(target, allowed=()):
     result = run(['fuser', '--'] + paths, timeout=15, check=False)
     if result.returncode not in (0, 1):
         raise Refusal('Cannot establish raw-device users: ' + result.stderr)
-    if re.search(r'Permission denied|Cannot (?:stat|open|access)', result.stderr, re.I):
+    if re.search(r'Permission denied|Cannot (?:stat|open|access)|Specified filename .* does not exist',
+                 result.stderr, re.I):
         raise Refusal('Raw-device user visibility is incomplete: ' + result.stderr)
     try:
         users = {int(value) for value in result.stdout.split()}
@@ -1311,13 +1450,16 @@ def exclusive_drive(target):
     # O_EXCL is a Linux block-device claim, in addition to advisory flock.
     # The same open file description is inherited by every dd worker. Neither
     # overwrite nor verification reopens a /dev path after confirmation.
-    fd = os.open(target['path'], os.O_RDWR | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW)
+    fd = None
     try:
+        with defer_signals():
+            fd = os.open(target['path'], os.O_RDWR | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW)
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         check_bound(fd, target)
         yield fd
     finally:
-        os.close(fd)
+        if fd is not None:
+            os.close(fd)
 
 
 def check_filesystem_bound(fd, part, target, parent_fd):
@@ -1397,11 +1539,11 @@ def monitor(procs, fd, target, prep, phase):
         check_bound(fd, target)
         prep.check()
         if time.monotonic() >= next_users:
-            check_raw_users(target, [os.getpid()] + [p.pid for p in procs])
             # The overwrite itself destroys partition/FS metadata. Recheck
             # immutable drive identity and all current protection/usage, rather
             # than requiring the original partition table to survive erasure.
-            revalidate(target, require_idle=True, partitions=False)
+            _graph, fresh = revalidate(target, require_idle=True, partitions=False)
+            check_raw_users(fresh, [os.getpid()] + [p.pid for p in procs])
             next_users = time.monotonic() + 5
         done = os.lseek(fd, 0, os.SEEK_CUR)
         LAST_BYTES[phase] = done
@@ -1445,12 +1587,15 @@ def hdd_backend(target, inspection_info, prep):
     global PHASE, WRITE_STARTED, WRITE_FINISHED, VERIFIED
     if not inspection_info['eligible']:
         raise Refusal('Backend eligibility was not established')
+    PHASE = 'pre-write checks'
     unmount_target(target)
     check_raw_users(target)
     with exclusive_drive(target) as fd:
         revalidate(target, require_idle=True)
         check_bound(fd, target)
         preflight_direct_read(fd, target)
+        _graph, fresh = revalidate(target, require_idle=True)
+        check_raw_users(fresh, allowed=(os.getpid(),))
         prep.check()
         require_runtime_directory()
         size = int(target['size'])
@@ -1493,12 +1638,15 @@ def hdd_backend(target, inspection_info, prep):
             check_bound(fd, target)
             if os.lseek(fd, 0, os.SEEK_CUR) != size:
                 raise Refusal('Verification byte count disagrees with accessible size')
+            _graph, fresh = revalidate(target, require_idle=True, partitions=False)
+            check_raw_users(fresh, allowed=(os.getpid(),))
+            prep.check()
             VERIFIED = True
         finally:
             if reader is not None and reader.stdout is not None and not reader.stdout.closed:
                 reader.stdout.close()
             finish_workers([p for p in (reader, comparator) if p is not None])
-    PHASE = 'result'
+    PHASE = 'session restoration'
 
 
 def confirmation(target, info):
@@ -1528,6 +1676,8 @@ def instructions(target, info):
 Selected drive identity (device paths may change):
 %s
 Storage type: %s
+Phase: inspection
+Outcome: manual procedure required. No overwrite was started by this selection.
 Why automatic erasure is unavailable or was declined:
 %s
 
@@ -1635,6 +1785,15 @@ def fs_clean(path, fs, pass_fds=()):
             raise Refusal('FAT filesystem is dirty or inconsistent: ' + text)
     elif fs == 'exfat':
         need('fsck.exfat')
+        # A read-only fsck can report clean while the main boot sector's
+        # VolumeDirty bit is still set. The backup sector's flags are stale.
+        if len(pass_fds) != 1:
+            raise Refusal('exFAT checks require the retained filesystem handle')
+        boot = os.pread(pass_fds[0], 512, 0)
+        if len(boot) != 512 or boot[3:11] != b'EXFAT   ' or boot[510:512] != b'\x55\xaa':
+            raise Refusal('Could not establish the main exFAT boot sector')
+        if int.from_bytes(boot[106:108], 'little') & 0x0006:
+            raise Refusal('exFAT reports a dirty volume or media failure')
         result = run(['fsck.exfat', '-n', path], timeout=None, check=False, pass_fds=pass_fds)
         text = result.stdout + result.stderr
         if result.returncode or re.search(r'dirty|corrupt(?:ed)?\s*[:=]\s*[1-9]|read error', text, re.I):
@@ -1645,10 +1804,17 @@ def fs_clean(path, fs, pass_fds=()):
         # probe and volume/journal metadata query are permitted as checks.
         run(['ntfs-3g.probe', '--readonly', path], timeout=60, pass_fds=pass_fds)
         metadata = run(['ntfsinfo', '-m', path], timeout=60, pass_fds=pass_fds).stdout
-        flags = re.search(r'Volume Flags:\s*0x([A-Fa-f0-9]+)', metadata)
-        restart = re.search(r'Restart state:\s*(\S+)', metadata)
-        if not flags or int(flags[1], 16) != 0 or not restart or restart[1] != 'CLEAN':
-            raise Refusal('NTFS volume/journal state is dirty, restricted or unknown')
+        flags = re.search(r'^\s*Volume Flags:[ \t]*0x([A-Fa-f0-9]+)\b', metadata, re.M)
+        if not flags or int(flags[1], 16) != 0:
+            raise Refusal('NTFS volume flags are dirty, restricted or unknown')
+        restart = re.search(r'^\s*Restart state:[ \t]*(\S+)', metadata, re.M)
+        # ntfsinfo emits this pair only after ntfs_check_logfile has verified
+        # an empty journal. A missing section on older tools is not evidence.
+        empty = re.search(r'^File_Logfile Information[ \t]*\n[ \t]+No restart page[ \t]*$', metadata, re.M)
+        if restart and restart[1] != 'CLEAN':
+            raise Refusal('NTFS restart state is ' + restart[1])
+        if not restart and not empty:
+            raise Refusal('ntfsinfo did not establish journal state; use a version that reports the NTFS journal')
         # The actual mount below uses norecover and must remain writable;
         # hibernation/Fast Startup must be rejected by the NTFS driver.
     else:
@@ -1734,9 +1900,9 @@ def instruction_directory(destination, expected_mount=None):
         os.close(directory)
 
 
-def write_exclusive(destination, payload, expected_mount=None):
+def write_exclusive(destination, payload, expected_mount=None, filename=NAME):
     with instruction_directory(destination, expected_mount) as directory:
-        fd = os.open(NAME, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+        fd = os.open(filename, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
                      0o600, dir_fd=directory)
         try:
             info = os.fstat(fd)
@@ -1756,11 +1922,11 @@ def write_exclusive(destination, payload, expected_mount=None):
         os.fsync(directory)
 
 
-def verify_text(destination, payload, expected_mount=None):
+def verify_text(destination, payload, expected_mount=None, filename=NAME):
     with instruction_directory(destination, expected_mount) as directory:
         # Nonblocking open allows fstat to reject a substituted FIFO/device
         # without waiting indefinitely for a peer before checking file type.
-        fd = os.open(NAME, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC,
+        fd = os.open(filename, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC,
                      dir_fd=directory)
         try:
             info = os.fstat(fd)
@@ -1804,8 +1970,7 @@ class MountCleanup:
         return False
 
 
-def save_instructions(target, info, text, run_dir):
-    global PHASE
+def save_choices(target, info):
     if not info['stable'] or not target.get('diskseq'):
         raise Refusal('Identity is not established strongly enough for saving')
     if target.get('tran') == 'usb' and info['media'] not in {'HDD', 'SSD'}:
@@ -1814,32 +1979,53 @@ def save_instructions(target, info, text, run_dir):
         raise Refusal('USB bridge does not establish physical HDD/SSD media identity')
     if target['physical_path'].startswith('/sys/devices/virtual/') or target.get('ro'):
         raise Refusal('Virtual or read-only target cannot receive instructions')
-    revalidate(target)
     choices = [p for p in target['parts'] if p.get('fstype') in {'ntfs', 'vfat', 'ext2', 'ext3', 'ext4', 'exfat'} and not p.get('ro')]
     if not target['parts'] and target.get('fstype') in {'ntfs', 'vfat', 'ext2', 'ext3', 'ext4', 'exfat'}:
         choices = [target]
     if not choices:
         raise Refusal('No existing allowed writable filesystem on this target; no formatting or unlocking will be attempted')
+    return choices
+
+
+def save_instructions(target, info, text, run_dir, filename=NAME):
+    global PHASE
+    revalidate(target)
+    choices = save_choices(target, info)
     for i, part in enumerate(choices, 1):
         say('[%d]' % i, part['path'], part['fstype'], '| label:', part.get('label'))
     if len(choices) > 1:
-        answer = ask('Choose the target filesystem number, or anything else to cancel: ')
+        try:
+            answer = ask('Choose the target filesystem number, or anything else to cancel: ')
+        except EOFError:
+            say('SAVE CANCELLED: end of input.')
+            raise
         if not re.fullmatch(r'[1-9][0-9]{0,5}', answer) or int(answer) > len(choices):
-            raise Refusal('No destination was selected')
+            say('SAVE CANCELLED: no destination selected.')
+            return
         part = choices[int(answer) - 1]
     else:
         part = choices[0]
-    say('Saving modifies existing filesystem metadata on', part['path'], 'and may take time for read-only consistency checks.')
-    if ask('Type SAVE to authorize mounting and creating the instruction file on this target: ') != 'SAVE':
-        raise Refusal('Saving cancelled')
-    need('mount', 'umount')
+    say('Report destination:', filename, 'at the root of', part['path'], '| label:', part.get('label'))
+    say('Saving changes filesystem metadata and requires a read-only consistency check first.')
+    try:
+        answer = ask('Type SAVE to create this file, or anything else to skip: ')
+    except EOFError:
+        say('SAVE CANCELLED: end of input.')
+        raise
+    if answer != 'SAVE':
+        say('SAVE CANCELLED: no file was created.')
+        return
     destination = os.path.join(run_dir, 'target-mount')
-    os.mkdir(destination, 0o700)
-    mounted = False
+    created_directory = mounted = may_exist = completed = False
     parent_fd = None
     partition_fd = None
-    PHASE = 'instruction saving'
+    PHASE = 'report saving'
+    stage = 'preparation'
     try:
+        need('mount', 'umount')
+        with defer_signals():
+            os.mkdir(destination, 0o700)
+            created_directory = True
         with Preparation() as prep, MountCleanup(destination):
             unmount_target(target)
             check_raw_users(target)
@@ -1855,7 +2041,9 @@ def save_instructions(target, info, text, run_dir):
                 check_raw_users(target, allowed=(os.getpid(),))
                 # Checkers open the retained device, rather than a reusable
                 # /dev pathname, and inherit it until they have been reaped.
+                stage = 'read-only filesystem check'
                 fs_clean('/proc/self/fd/' + str(claimed_fd), part['fstype'], pass_fds=(claimed_fd,))
+                stage = 'validating the mount handover'
                 revalidate(target, require_idle=True)
                 check_raw_users(target, allowed=(os.getpid(),))
                 # Retain an independently opened, validated generation handle
@@ -1877,6 +2065,7 @@ def save_instructions(target, info, text, run_dir):
                 check_filesystem_bound(partition_fd, part, target, parent_fd)
                 prep.check()
             try:
+                stage = 'writable mount'
                 writable_mount = mount_fs(part['path'], destination, part['fstype'], before_mount=mount_ready)
             finally:
                 # Even a mount-validation error must clean up an actual mount.
@@ -1884,8 +2073,15 @@ def save_instructions(target, info, text, run_dir):
             check_filesystem_bound(partition_fd, part, target, parent_fd)
             require_runtime_directory()
             payload = text.encode('utf-8')
-            write_exclusive(destination, payload, expected_mount=writable_mount)
+            stage = 'file creation and flush'
+            may_exist = True
+            try:
+                write_exclusive(destination, payload, expected_mount=writable_mount, filename=filename)
+            except FileExistsError as exc:
+                may_exist = False
+                raise Refusal('a file named %s already exists' % filename) from exc
             check_filesystem_bound(partition_fd, part, target, parent_fd)
+            stage = 'unmount after writing'
             run(['umount', '-n', '--', destination], timeout=120)
             mounted = False
             revalidate(target, require_idle=True)
@@ -1893,16 +2089,26 @@ def save_instructions(target, info, text, run_dir):
             check_filesystem_bound(partition_fd, part, target, parent_fd)
             prep.check()
             try:
+                stage = 'read-only remount'
                 readonly_mount = mount_fs(part['path'], destination, part['fstype'], readonly=True, before_mount=mount_ready)
             finally:
                 mounted = os.path.ismount(destination)
             check_filesystem_bound(partition_fd, part, target, parent_fd)
-            verify_text(destination, payload, expected_mount=readonly_mount)
+            stage = 'file read-back'
+            verify_text(destination, payload, expected_mount=readonly_mount, filename=filename)
+            stage = 'final unmount and cleanup'
             run(['umount', '-n', '--', destination], timeout=120)
             mounted = False
             check_filesystem_bound(partition_fd, part, target, parent_fd)
             prep.check()
-        say('Instructions saved, flushed and verified:', part['path'] + '/' + NAME)
+        completed = True
+    except (Refusal, OSError, subprocess.SubprocessError, ValueError, KeyError) as exc:
+        raise SaveFailure(part['path'], stage, exc, may_exist) from exc
+    except Interrupted:
+        say('SAVE INTERRUPTED:', part['path'], 'during', stage)
+        if may_exist:
+            say('A partial or unverified file may exist:', filename)
+        raise
     finally:
         handlers = {sig: signal.signal(sig, signal.SIG_IGN)
                     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
@@ -1919,30 +2125,107 @@ def save_instructions(target, info, text, run_dir):
                 os.close(partition_fd)
             if parent_fd is not None:
                 os.close(parent_fd)
-            if not mounted:
+            if created_directory and not mounted:
                 os.rmdir(destination)
+        except OSError as exc:
+            if completed:
+                raise SaveFailure(part['path'], 'save cleanup', exc, may_exist) from exc
+            say('SAVE CLEANUP FAILED:', destination, '|', exc)
         finally:
             for sig, handler in handlers.items():
                 signal.signal(sig, handler)
-        PHASE = 'inspection'
+            PHASE = 'inspection'
+    say('SAVE OK:', filename, 'at the root of', part['path'], '| label:', part.get('label'))
+
+
+def offer_report(target, info, text, run_dir, filename=NAME, unavailable=None):
+    global PHASE
+    display_text(text)
+    if unavailable:
+        say('SAVE UNAVAILABLE:', target['path'], '|', unavailable)
+        return
+    try:
+        save_instructions(target, info, text, run_dir, filename=filename)
+    except SaveFailure as exc:
+        say('SAVE FAILED:', exc)
+        if exc.may_exist:
+            say('A partial or unverified file may exist:', filename)
+        display_text(text)
+    except (Refusal, OSError, subprocess.SubprocessError, ValueError, KeyError) as exc:
+        say('SAVE UNAVAILABLE:', target['path'], '|', exc)
+    except Interrupted:
+        PHASE = 'report saving'
+        display_text(text)
+        raise
 
 
 def manual(target, info, run_dir):
-    text = instructions(target, info)
-    display_text(text)
-    if ask('Save these instructions on the selected target drive? [yes/NO] ') == 'yes':
-        try:
-            save_instructions(target, info, text, run_dir)
-        except (Refusal, OSError, subprocess.SubprocessError, ValueError, KeyError) as exc:
-            say('Saving impossible or failed:', exc)
-            failure_details(exc)
-            say('No other destination will be used. A partial file may remain on the selected target.')
-            display_text(text)
-        except Interrupted:
-            say('Instruction saving interrupted; no alternate destination was used.')
-            display_text(text)
-            raise
+    offer_report(target, info, instructions(target, info), run_dir)
     say('Outcome: manual procedure required. No erasure was performed by this selection.')
+
+
+def erase_failure_report(target, error):
+    if VERIFIED:
+        result = 'Overwrite and read-back completed. Review the failure before releasing this drive.'
+    elif WRITE_FINISHED:
+        result = 'Overwrite completed; verification incomplete. Do not release this drive.'
+    elif WRITE_STARTED:
+        result = 'Erasure incomplete. Do not release this drive.'
+    else:
+        result = 'No overwrite was started.'
+    lines = ['DRIVE ERASURE FAILURE REPORT', result,
+             'Phase: ' + clean(PHASE), 'Error: ' + clean(error),
+             'Method: whole-drive zero overwrite with complete direct-I/O read-back',
+             'Kernel: ' + clean(os.uname().release)]
+    lines += ['%s: %s' % (key, clean(target.get(key))) for key in
+              ('path', 'model', 'serial', 'wwn', 'size', 'maj:min', 'diskseq', 'physical_path')]
+    lines += ['%s observed bytes: %d' % (phase, count) for phase, count in LAST_BYTES.items()]
+    if OP_STARTED is not None:
+        lines.append('Elapsed seconds: %.1f' % (time.monotonic() - OP_STARTED))
+    return '\n'.join(lines) + '\n'
+
+
+def preflight(graph, candidates):
+    say('Read-only preflight may wake drives. Filesystem consistency and write-time checks remain pending.')
+    runtime_issue = None
+    try:
+        require_runtime_directory()
+    except (Refusal, OSError, subprocess.SubprocessError, ValueError, KeyError) as exc:
+        runtime_issue = str(exc)
+        say('Runtime prerequisite:', runtime_issue)
+    shared_block = bool(graph.blockers or runtime_issue)
+    status = 2 if shared_block else 0
+    for target in candidates:
+        say('')
+        say('Preflight:', target['path'], '| model:', target.get('model'), '| serial:', target.get('serial'))
+        try:
+            info = inspection(target, graph, verbose=False)
+        except (Refusal, OSError, subprocess.SubprocessError, ValueError, KeyError) as exc:
+            say('Erase and save eligibility unknown:', exc)
+            status = 2
+            continue
+        if shared_block:
+            say('Erase and save blocked by the session prerequisites above.')
+        reasons = [reason for reason in info['reasons'] if reason not in graph.blockers]
+        if reasons:
+            say('Automatic erase unavailable:')
+            for reason in reasons:
+                say(' ', reason)
+            if status == 0:
+                status = 3
+        elif not shared_block:
+            say('Erase candidate: native ATA HDD overwrite with full read-back.')
+        try:
+            if any(target['holders'].values()):
+                raise Refusal('Active storage holders on the target')
+            need('mount', 'umount', 'fuser', 'pgrep', 'systemctl', 'systemd-inhibit')
+            choices = save_choices(target, info)
+        except Refusal as exc:
+            say('Report save unavailable:', exc)
+        else:
+            if not shared_block:
+                say('Potential report destinations:', [part['path'] for part in choices])
+    return status
 
 
 def namespace_check():
@@ -1984,6 +2267,8 @@ def main():
     if sys.argv[1] == '--check':
         inventory(graph)
         return 2 if graph.blockers else 0
+    if sys.argv[1] == '--preflight':
+        return preflight(graph, inventory(graph, selecting=False))
     TTY = open('/dev/tty', 'r', encoding='utf-8', errors='strict')
     require_runtime_directory()
     # Abstract Unix socket: single-instance lock without a persistent lock file.
@@ -2019,6 +2304,7 @@ def main():
             describe(target)
             if ask('Type INSPECT to inspect this drive, or anything else to cancel: ') != 'INSPECT':
                 continue
+            info = preparation = None
             try:
                 current = Graph()
                 fresh = current.drive(target['kname'])
@@ -2036,9 +2322,12 @@ def main():
                     continue
                 started = time.monotonic()
                 OP_STARTED = started
-                with Preparation() as prep:
+                PHASE = 'preparation'
+                preparation = Preparation()
+                with preparation as prep:
                     # Repeat protection and the read-only recommendation after
                     # confirmation, before any filesystem unmount or overwrite.
+                    PHASE = 'revalidating the confirmed drive'
                     checked_graph, _fresh = revalidate(target)
                     checked_info = inspection(target, checked_graph)
                     if not checked_info['eligible']:
@@ -2060,20 +2349,16 @@ def main():
             except (Refusal, OSError, subprocess.SubprocessError, ValueError, KeyError) as exc:
                 say('')
                 say('Outcome: failed/refused:', exc)
-                failure_details(exc)
-                if WRITE_STARTED:
-                    say('Drive:', target.get('model'), '| serial:', target.get('serial'),
-                        '| WWN:', target.get('wwn'), '| scope:', target['size'], 'accessible bytes.')
-                    say('Method: zero overwrite + full direct read-back; observed progress:', LAST_BYTES)
-                    if OP_STARTED is not None:
-                        say('Duration: %.1f minutes.' % ((time.monotonic() - OP_STARTED) / 60))
-                    if WRITE_FINISHED:
-                        say('Overwrite completed; verification or completion handling failed. Do not release this drive.')
-                    else:
-                        say('Erasure incomplete. Do not release this drive.')
-                else:
-                    say('No overwrite was started. No automatic destructive fallback will be attempted.')
                 outcome.record(2, target)
+                unavailable = None
+                if WRITE_STARTED:
+                    unavailable = 'overwrite may have changed the target filesystem'
+                elif info is None:
+                    unavailable = 'inspection did not establish target eligibility for saving'
+                elif preparation is not None and preparation.cleanup_failed is True:
+                    unavailable = 'session settings could not be restored after the failed operation'
+                offer_report(target, info, erase_failure_report(target, exc), run_dir,
+                             filename=FAILURE_NAME, unavailable=unavailable)
                 say('Refresh and inspect again before any further operation.')
     except EOFError:
         say('Cancelled: end of input. No automatic resume.')
@@ -2117,6 +2402,8 @@ except Interrupted as exc:
     else:
         say('')
         say('Interrupted during', PHASE + '. No overwrite was started.')
+    if CURRENT_TARGET is not None and OP_STARTED is not None and PHASE != 'report saving':
+        display_text(erase_failure_report(CURRENT_TARGET, 'Interrupted by signal %d' % exc.signum))
     sys.exit(128 + exc.signum)
 except (Refusal, OSError, subprocess.SubprocessError, ValueError, KeyError) as exc:
     say('Refused:', exc)

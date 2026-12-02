@@ -146,6 +146,11 @@ def filesystem_checks(h, loop, destination, filesystem, formatter):
     # formatter is fixed by the test source; no metadata-supplied commands.
     h.run(formatter + [loop.path], timeout=120)
     loop.assert_owned()
+    # These images live on the guest's private tmpfs. Exercise the production
+    # kernel loop-backing resolver before using the test-owned block device.
+    graph = h.Graph()
+    if graph.loop_storage(loop.target, set()):
+        raise RuntimeError('Guest-owned RAM image resolved to physical backing storage')
     parent_fd = os.open(loop.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
         h.fcntl.flock(parent_fd, h.fcntl.LOCK_EX | h.fcntl.LOCK_NB)
@@ -170,10 +175,11 @@ def filesystem_checks(h, loop, destination, filesystem, formatter):
         if filesystem in {'ext3', 'ext4'}:
             if writable_mount['fstype'] != 'ext4' or {'noload', 'norecovery'} & set(writable_mount['options'].split(',')):
                 raise RuntimeError('Writable internal-journal ext4-driver mount was not established')
-        h.write_exclusive(destination, payload, expected_mount=writable_mount)
+        h.write_exclusive(destination, payload, expected_mount=writable_mount,
+                          filename=h.FAILURE_NAME)
         try:
             h.write_exclusive(destination, b'must not replace the existing file',
-                              expected_mount=writable_mount)
+                              expected_mount=writable_mount, filename=h.FAILURE_NAME)
         except FileExistsError:
             pass
         else:
@@ -181,7 +187,7 @@ def filesystem_checks(h, loop, destination, filesystem, formatter):
         h.run(['umount', '-n', '--', destination], timeout=120)
         loop.assert_owned()
         readonly_mount = h.mount_fs(loop.path, destination, filesystem, readonly=True, before_mount=loop.idle)
-        h.verify_text(destination, payload, expected_mount=readonly_mount)
+        h.verify_text(destination, payload, expected_mount=readonly_mount, filename=h.FAILURE_NAME)
         h.run(['umount', '-n', '--', destination], timeout=120)
     loop.idle()
     print('PASS: clean restricted mount, exclusive TXT creation and read-back:', filesystem, flush=True)
