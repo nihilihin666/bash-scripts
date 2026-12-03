@@ -7,7 +7,7 @@ set -u
 # Linux diagnostic info collector
 #
 # Features:
-# - Detect apt (Ubuntu/Debian family) or dnf (Fedora)
+# - Detect apt (Ubuntu/Debian family), dnf (Fedora), or the Omarchy CLI
 # - Install missing tools used by the script
 # - Default console output: useful, filtered, human-friendly
 # - --min: even more filtered console output
@@ -88,6 +88,15 @@ need_sudo_prefix() {
 }
 
 detect_pkg_manager() {
+    if grep -Eq '^ID=("omarchy"|omarchy)$' /etc/os-release 2>/dev/null; then
+        if have_cmd omarchy; then
+            echo "omarchy"
+        else
+            echo "unknown"
+        fi
+        return
+    fi
+
     if have_cmd apt-get; then
         echo "apt"
         return
@@ -204,6 +213,18 @@ install_missing_tools() {
                 esac
             done
             ;;
+        omarchy)
+            for cmd in "${missing_cmds[@]}"; do
+                case "$cmd" in
+                    inxi|lshw)       missing_pkgs+=("$cmd") ;;
+                    lspci)          missing_pkgs+=("pciutils") ;;
+                    glxinfo)        missing_pkgs+=("mesa-utils") ;;
+                    lsblk)          missing_pkgs+=("util-linux") ;;
+                    free)           missing_pkgs+=("procps-ng") ;;
+                    lsusb)          missing_pkgs+=("usbutils") ;;
+                esac
+            done
+            ;;
         *)
             echo "Unsupported package manager. Install these manually if needed:"
             echo "  ${missing_cmds[*]}"
@@ -240,6 +261,10 @@ install_missing_tools() {
             else
                 dnf install -y "${deduped_pkgs[@]}"
             fi
+            ;;
+        omarchy)
+            echo "Installing via Omarchy: ${deduped_pkgs[*]}"
+            omarchy pkg add "${deduped_pkgs[@]}"
             ;;
     esac
 }
@@ -1006,8 +1031,11 @@ main() {
         dnf)
             echo "Detected package manager: dnf"
             ;;
+        omarchy)
+            echo "Detected package manager: Omarchy"
+            ;;
         *)
-            echo "Could not detect apt or dnf."
+            echo "Could not detect apt, dnf, or the Omarchy CLI."
             echo "The script will still print what it can, but cannot auto-install missing tools."
             ;;
     esac

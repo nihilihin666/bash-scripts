@@ -2,20 +2,21 @@
 
 set -euo pipefail
 
-# Update the Codex CLI through npm without running npm as root.
+# Update Codex through its active Omarchy mise installation or user npm.
 
 readonly PACKAGE="@openai/codex"
 
 usage() {
     cat <<EOF
-Update the Codex CLI through npm as the current user.
+Update the Codex CLI as the current user. Uses mise for Omarchy-managed
+Codex and npm for npm installations.
 
 Usage: $0 [--help]
 
 Options:
   -h, --help  Show this help.
 
-Run as your normal user, without sudo. Requires npm.
+Run as your normal user, without sudo.
 EOF
 }
 
@@ -136,12 +137,55 @@ verify_update() {
     fi
 }
 
+codex_provider() {
+    local active=$1 resolved data_dir
+    data_dir="${MISE_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/mise}"
+    resolved=$(realpath -m -- "$active") || return 1
+    case "$active:$resolved" in
+        "$data_dir"/command-wrappers/bin/codex:*|"$data_dir"/shims/codex:*|\
+        *:"$data_dir"/installs/codex/*|*:"$HOME"/.local/share/mise/installs/codex/*)
+            printf 'mise\n'
+            ;;
+        *:*/node_modules/@openai/codex/*)
+            printf 'npm\n'
+            ;;
+        *)
+            if [[ "$active" == /* ]] && grep -Eq '^ID=("omarchy"|omarchy)$' /etc/os-release 2>/dev/null; then
+                return 1
+            fi
+            printf 'npm\n'
+            ;;
+    esac
+}
+
+update_mise_codex() (
+    local active=$1
+    command -v mise >/dev/null 2>&1 || die "mise is required to update $active."
+    # Resolve workstation tool configuration outside the caller's project.
+    cd / || exit 1
+    if mise which codex >/dev/null 2>&1; then
+        mise upgrade codex || exit "$?"
+    else
+        mise install codex || exit "$?"
+    fi
+    "$active" --version
+)
+
 main() {
     local latest_version install_prefix installed_version
+    local active provider
     local path_already_included=0
 
     parse_args "$@"
     require_normal_user
+    if active=$(command -v codex); then
+        provider=$(codex_provider "$active") ||
+            die "cannot identify the provider for $active; update it through its installer."
+        if [[ "$provider" == mise ]]; then
+            update_mise_codex "$active"
+            return
+        fi
+    fi
     require_npm
     print_current_versions
 

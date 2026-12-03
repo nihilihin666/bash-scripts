@@ -2,8 +2,8 @@
 
 set -euo pipefail
 
-# Download a YouTube video, or extract MP3 audio with --audio-only. Missing Python,
-# pipx, ffmpeg, and yt-dlp dependencies are installed automatically.
+# Download a YouTube video, or extract MP3 audio with --audio-only.
+# Missing tools are installed automatically. Omarchy uses its native yt-dlp package.
 
 readonly OUTDIR="$HOME/bash-scripts-output/youtube-downloaded"
 
@@ -32,6 +32,9 @@ Options:
 
 Output:
   $HOME/bash-scripts-output/youtube-downloaded/
+
+Reuses an installed yt-dlp. Omarchy installs missing tools through its package
+manager. Other supported systems can install yt-dlp through pipx.
 
 Examples:
   ./bash-scripts/youtube-download.sh 'https://www.youtube.com/watch?v=VancAKcmO6s'
@@ -107,6 +110,11 @@ run_as_root() {
 detect_package_manager() {
     local manager
 
+    if grep -Eq '^ID=("omarchy"|omarchy)$' /etc/os-release 2>/dev/null; then
+        command_exists omarchy || return 1
+        printf 'omarchy\n'
+        return 0
+    fi
     for manager in dnf apt-get pacman zypper; do
         if command_exists "$manager"; then
             printf '%s\n' "$manager"
@@ -123,6 +131,9 @@ install_os_packages() {
     package_manager="$(detect_package_manager)" \
         || die "unsupported package manager. Install manually: ${packages[*]}"
     case "$package_manager" in
+        omarchy)
+            omarchy pkg add "${packages[@]}"
+            ;;
         dnf)
             run_as_root dnf install -y "${packages[@]}"
             ;;
@@ -144,11 +155,28 @@ install_os_packages() {
 }
 
 ensure_base_requirements() {
-    local missing_packages=()
+    local missing_packages=() manager
 
-    command_exists python3 || missing_packages+=(python3)
-    command_exists pipx || missing_packages+=(pipx)
+    if ! command_exists python3 || ! command_exists ffmpeg ||
+        { ! resolve_yt_dlp && ! command_exists pipx; }; then
+        manager=$(detect_package_manager) || die "unsupported package manager. Install missing tools manually."
+    else
+        return 0
+    fi
+    if ! command_exists python3; then
+        case "$manager" in
+            omarchy|pacman) missing_packages+=(python) ;;
+            *) missing_packages+=(python3) ;;
+        esac
+    fi
     command_exists ffmpeg || missing_packages+=(ffmpeg)
+    if ! resolve_yt_dlp && ! command_exists pipx; then
+        case "$manager" in
+            omarchy) ;;
+            pacman) missing_packages+=(python-pipx) ;;
+            *) missing_packages+=(pipx) ;;
+        esac
+    fi
 
     if (( ${#missing_packages[@]} > 0 )); then
         echo "Installing missing requirements: ${missing_packages[*]}"
@@ -167,22 +195,42 @@ resolve_yt_dlp() {
 }
 
 ensure_yt_dlp() {
+    local manager
     resolve_yt_dlp && return 0
 
     echo "Installing missing requirement: yt-dlp"
-    pipx install yt-dlp
+    manager=$(detect_package_manager) || manager=
+    if [[ "$manager" == omarchy ]]; then
+        omarchy pkg add yt-dlp
+    else
+        pipx install yt-dlp
+    fi
     if ! resolve_yt_dlp; then
         echo "Error: yt-dlp was installed, but it is not available on PATH." >&2
-        echo "Try running: pipx ensurepath" >&2
-        echo "Then reopen the terminal and run this script again." >&2
+        if [[ "$manager" != omarchy ]]; then
+            echo "Try running: pipx ensurepath" >&2
+            echo "Then reopen the terminal and run this script again." >&2
+        fi
         exit 1
     fi
 }
 
 upgrade_yt_dlp() {
+    local executable resolved
+    executable=$(command -v "$YT_DLP") || return 1
+    resolved=$(realpath -e -- "$executable") || return 1
+    if [[ "$executable" == /usr/bin/* || "$resolved" == /usr/bin/* ]] ||
+        { command_exists pacman && pacman -Qo -- "$executable" >/dev/null 2>&1; }; then
+        if [[ $(detect_package_manager) == omarchy ]]; then
+            printf 'Update the packaged yt-dlp with omarchy update, then retry.\n' >&2
+        else
+            printf 'Update the packaged yt-dlp through your system package manager, then retry.\n' >&2
+        fi
+        return 1
+    fi
     echo "Trying to upgrade yt-dlp, because YouTube may have changed something..."
 
-    if command_exists pipx && pipx list 2>/dev/null | grep -q 'package yt-dlp '; then
+    if [[ "$resolved" == */venvs/yt-dlp/bin/yt-dlp ]] && command_exists pipx; then
         pipx upgrade yt-dlp || true
     else
         "$YT_DLP" -U || true
@@ -238,8 +286,9 @@ main() {
     mkdir -p "$OUTDIR"
 
     run_download && return 0
-    upgrade_yt_dlp
-    run_download && return 0
+    if upgrade_yt_dlp; then
+        run_download && return 0
+    fi
     print_auth_hint
     return 1
 }

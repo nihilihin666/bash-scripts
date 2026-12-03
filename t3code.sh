@@ -29,7 +29,7 @@
 #   ./bash-scripts/t3code.sh -- --verbose
 #
 # Notes:
-# - supports Ubuntu and Fedora style systems
+# - supports Ubuntu, Fedora, and Omarchy
 # - installs curl, jq, and checksum tools automatically if missing
 # - AppImage is stored in ~/.local/opt/t3code
 # - extracted releases are stored under ~/.local/opt/t3code/releases
@@ -114,6 +114,11 @@ have_cmd() {
 }
 
 detect_pkg_manager() {
+    if grep -Eq '^ID=("omarchy"|omarchy)$' /etc/os-release 2>/dev/null; then
+        have_cmd omarchy && echo omarchy
+        return 0
+    fi
+
     if have_cmd apt-get; then
         echo "apt"
         return
@@ -143,7 +148,7 @@ install_required_tools() {
     pm="$(detect_pkg_manager)"
 
     if [ -z "$pm" ]; then
-        echo "Error: curl is missing, and no supported package manager was found (apt-get / dnf)." >&2
+        echo "Error: missing tools (${missing[*]}) and no supported package manager (apt-get, dnf, Omarchy CLI)." >&2
         exit 1
     fi
 
@@ -156,6 +161,9 @@ install_required_tools() {
             ;;
         dnf)
             sudo dnf install -y "${missing[@]}"
+            ;;
+        omarchy)
+            omarchy pkg add "${missing[@]}"
             ;;
     esac
 }

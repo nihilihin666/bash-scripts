@@ -2,7 +2,7 @@
 
 set -euo pipefail
 
-# Start or reuse ssh-agent and ensure a selected key is loaded.
+# Set up Omarchy's session agent or start/reuse a shell agent and load a key.
 
 readonly AGENT_ENV_FILE="$HOME/.ssh/agent.env"
 
@@ -13,13 +13,14 @@ AGENT_TMP=""
 
 usage() {
     cat <<EOF
-Start or reuse ssh-agent and load a selected SSH key.
+On Omarchy, enable the desktop session SSH agent. Log out and back in afterward.
+On Fedora and other systems, start or reuse ssh-agent and load a selected key.
 
 Usage: $0 [--key filename] [--print-env]
 
 Options:
-  --key filename  Load this key from ~/.ssh (default: id_ed25519).
-  --print-env     Print only shell-compatible export commands to stdout.
+  --key filename  Load this key from ~/.ssh (default: id_ed25519; ignored on Omarchy).
+  --print-env     Print only shell-compatible exports to stdout (none on Omarchy).
   -h, --help      Show this help.
 EOF
 }
@@ -180,6 +181,17 @@ print_agent_environment() {
 
 main() {
     parse_args "$@"
+    if grep -Eq '^ID=("omarchy"|omarchy)$' /etc/os-release 2>/dev/null; then
+        (( EUID != 0 )) || die "run as your Omarchy desktop user without sudo"
+        command -v omarchy >/dev/null 2>&1 || die "required command not found: omarchy"
+        if [[ "$PRINT_ENV" -eq 1 ]]; then
+            omarchy setup security ssh-agent >&2
+        else
+            omarchy setup security ssh-agent
+        fi
+        return
+    fi
+
     validate_args
     require_commands
 

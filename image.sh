@@ -107,7 +107,7 @@ Selection and information:
 
 Notes:
   * Supported inputs are static JPEG, PNG, and WebP images.
-  * Missing packages are installed automatically on Ubuntu and Fedora.
+  * Missing packages are installed automatically on Ubuntu, Fedora, and Omarchy.
   * Required commands: ImageMagick (magick or convert/identify) and exiv2.
   * --dry-run never installs packages; --no-install disables installation.
   * Existing destination files are never overwritten.
@@ -386,7 +386,7 @@ detect_distribution() {
     fi
 
     case "$DISTRO_ID" in
-        ubuntu|fedora) return 0 ;;
+        ubuntu|fedora|omarchy) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -405,7 +405,7 @@ collect_missing_packages() {
 
     if ! imagemagick_available; then
         case "$DISTRO_ID" in
-            ubuntu) append_unique_package "imagemagick" ;;
+            ubuntu|omarchy) append_unique_package "imagemagick" ;;
             fedora) append_unique_package "ImageMagick" ;;
         esac
     fi
@@ -420,6 +420,7 @@ collect_missing_packages() {
             case "$DISTRO_ID" in
                 ubuntu) append_unique_package "icc-profiles-free" ;;
                 fedora) append_unique_package "icc-profiles-openicc" ;;
+                omarchy) append_unique_package "ghostscript" ;;
             esac
         fi
     fi
@@ -433,6 +434,7 @@ manual_install_command() {
         fedora)
             printf 'sudo dnf install -y'
             ;;
+        omarchy) printf 'omarchy pkg add' ;;
     esac
     printf ' %q' "${MISSING_PACKAGES[@]}"
     printf '\n'
@@ -441,7 +443,7 @@ manual_install_command() {
 install_missing_packages() {
     local root_prefix=()
 
-    if (( EUID != 0 )); then
+    if (( EUID != 0 )) && [[ "$DISTRO_ID" != omarchy ]]; then
         if ! command -v sudo >/dev/null 2>&1; then
             err "sudo is required to install missing packages."
             err "Install them manually with: $(manual_install_command)"
@@ -469,6 +471,13 @@ install_missing_packages() {
                 return 1
             fi
             "${root_prefix[@]}" dnf install -y "${MISSING_PACKAGES[@]}" || return 1
+            ;;
+        omarchy)
+            if ! command -v omarchy >/dev/null 2>&1; then
+                err "Omarchy was detected, but its CLI is unavailable."
+                return 1
+            fi
+            omarchy pkg add "${MISSING_PACKAGES[@]}" || return 1
             ;;
         *)
             return 1
@@ -510,7 +519,7 @@ ensure_dependencies() {
 
     if ! detect_distribution; then
         err "Missing dependencies: ${initial_missing[*]}"
-        err "Automatic installation supports Ubuntu and Fedora only (detected: ${DISTRO_ID:-unknown})."
+        err "Automatic installation supports Ubuntu, Fedora, and Omarchy (detected: ${DISTRO_ID:-unknown})."
         exit 1
     fi
 
@@ -587,6 +596,7 @@ find_srgb_profile() {
         "/usr/share/color/icc/OpenICC/sRGB.icc"
         "/usr/share/color/icc/openicc/sRGB.icc"
         "/usr/share/color/icc/ghostscript/srgb.icc"
+        "/usr/share/ghostscript/iccprofiles/srgb.icc"
         "/usr/local/share/color/icc/sRGB.icc"
     )
 

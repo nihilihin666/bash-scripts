@@ -7,7 +7,7 @@ set -Eeuo pipefail
 # - optional bottom panel
 # - optional black background (confirmation defaults to No)
 # - clean session behavior
-# - keyboard: keep gb+hu, switch with both Shift keys, disable Caps Lock
+# - keyboard: keep gb+hu, switch with both Alt keys, disable Caps Lock
 # - desktop/laptop mode tweaks
 # - optional hidden files in Thunar
 #
@@ -571,14 +571,14 @@ configure_keyboard() {
   fi
 
   if ! sudo localectl --no-convert set-x11-keymap \
-      "$final_layout" "" "" "grp:shifts_toggle,caps:none"; then
+      "$final_layout" "" "" "grp:alts_toggle,caps:none"; then
     warn "Could not persist the XFCE X11 keyboard configuration."
     return 1
   fi
 
   if [[ -n "${DISPLAY:-}" ]] && command -v setxkbmap >/dev/null 2>&1; then
     if ! run_as_user setxkbmap -layout "$final_layout" \
-        -option '' -option 'grp:shifts_toggle' -option 'caps:none'; then
+        -option '' -option 'grp:alts_toggle' -option 'caps:none'; then
       warn "Could not apply the live X11 keyboard configuration; restoring the previous persistent configuration."
       restore_x11_keyboard_state \
         "$current_layout" "$current_model" "$current_variant" "$current_options" \
@@ -589,7 +589,7 @@ configure_keyboard() {
     live_layout="$(run_as_user setxkbmap -query 2>/dev/null | awk '/^layout:/ {print $2}')"
     live_options="$(run_as_user setxkbmap -query 2>/dev/null | awk '/^options:/ {$1=""; sub(/^ +/, ""); print}')"
     if [[ "$live_layout" != "$final_layout" \
-        || "$live_options" != *grp:shifts_toggle* \
+        || "$live_options" != *grp:alts_toggle* \
         || "$live_options" != *caps:none* ]]; then
       warn "Live X11 keyboard verification failed; restoring the previous persistent configuration."
       restore_x11_keyboard_state \
