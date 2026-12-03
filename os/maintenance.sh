@@ -7,13 +7,13 @@ Usage: $0 [--apply | --apply-all] [--dry-run] [--yes]
        [--t3-releases] [--docker-build-cache] [--firewall-details]
 
 Report on local disk space, update age, system health and cleanup candidates.
-Run as your normal user. Fedora is supported first; other distros get portable checks.
+Run as your normal user. Fedora and Omarchy have distro-specific reporting.
 
   --apply               Clean npm, Go and Fedora downloaded-package caches on /.
   --t3-releases         Include inactive T3 Code releases; keep a rollback copy.
   --docker-build-cache  Include unused build cache older than 7 days on local Docker.
   --apply-all           Apply standard cleanup and both optional actions.
-  --firewall-details    Show detailed firewalld zone rules via terminal sudo.
+  --firewall-details    Show detailed firewalld or UFW status via terminal sudo.
   --dry-run             Preview selected actions without cleaning or invoking sudo.
   --yes                 Skip the apply prompt and use noninteractive sudo.
   --help, -h            Show this help and exit.
@@ -232,6 +232,47 @@ else:
 PY
 }
 
+omarchy_update_age() {
+    local logfile
+    logfile=$(timeout 5s pacman-conf LogFile 2>/dev/null) || return 1
+    [[ "$logfile" == /* && -f "$logfile" ]] || return 1
+    python3 - "$logfile" <<'PYTHON'
+from datetime import datetime
+import re
+import sys
+
+full = transaction = False
+last = None
+with open(sys.argv[1], encoding="utf-8", errors="replace") as log:
+    for line in log:
+        entry = re.fullmatch(r"\[([^]]+)\] \[(PACMAN|ALPM)\] (.*)\n?", line)
+        if not entry:
+            continue
+        stamp, source, message = entry.groups()
+        if source == "PACMAN" and message.startswith("Running "):
+            full = transaction = False
+        elif source == "PACMAN" and message == "starting full system upgrade":
+            full, transaction = True, False
+        elif source == "ALPM" and message == "transaction started":
+            transaction = full
+        elif source == "ALPM" and message.startswith("transaction "):
+            if transaction and message == "transaction completed":
+                try:
+                    last = datetime.fromisoformat(stamp).astimezone()
+                except ValueError:
+                    pass
+            full = transaction = False
+
+if last is None:
+    sys.exit(1)
+age = (datetime.now().astimezone() - last).total_seconds() / 3600
+status = "WARNING" if age > 72 else "OK"
+print(f"  {status} last completed Omarchy package upgrade: {last.isoformat()} ({age:.1f} hours ago)")
+if age > 72:
+    print("  Run the Omarchy updater (os/omarchy/omarchy-update-all.sh) when ready.")
+PYTHON
+}
+
 health_report() {
     local status output result
     printf '\nSystem health\n'
@@ -247,6 +288,13 @@ health_report() {
             printf '  WARNING reboot indicated by DNF\n'
         else
             printf '  Reboot: DNF check unavailable\n'
+        fi
+    elif [[ ${distro:-} == omarchy ]]; then
+        omarchy_update_age 2>/dev/null || printf '  Omarchy package upgrade age: unavailable\n'
+        if [[ -e "$HOME/.local/state/omarchy/reboot-required" || -e /run/reboot-required ]]; then
+            printf '  WARNING reboot requested by the system\n'
+        else
+            printf '  Reboot: no Omarchy reboot marker found\n'
         fi
     else
         printf '  Update age: unavailable (Fedora with DNF5 required)\n'
@@ -303,7 +351,16 @@ health_report() {
 firewall_report() {
     local output zones
     printf '\nFirewall and listening ports\n'
-    if have firewall-cmd; then
+    if [[ ${distro:-} == omarchy ]]; then
+        output=$(timeout 5s systemctl is-active ufw.service 2>/dev/null)
+        case "$output" in
+            active)
+                printf '  UFW service: active (rules are available with --firewall-details)\n' ;;
+            inactive|failed)
+                printf '  WARNING UFW service: %s\n' "$output" ;;
+            *) printf '  UFW service status: unavailable\n' ;;
+        esac
+    elif have firewall-cmd; then
         output=$(LC_ALL=C timeout 10s firewall-cmd --state 2>&1)
         case "$output" in
             running)
@@ -352,7 +409,7 @@ firewall_report() {
 
 local_docker() {
     local endpoint
-    have docker && have systemctl || return 1
+    have "${docker_bin:-docker}" && have systemctl || return 1
     [[ -z "${DOCKER_HOST:-}" && "${DOCKER_CONTEXT:-default}" == default ]] || return 1
     [[ -S /var/run/docker.sock ]] &&
         [[ "$(stat -Lc %u -- /var/run/docker.sock)" == 0 ]] &&
@@ -362,7 +419,7 @@ local_docker() {
 }
 
 docker_local() {
-    timeout 8s docker --context default "$@"
+    timeout 8s "${docker_bin:-docker}" --context default "$@"
 }
 
 docker_cache_eligible() {
@@ -413,11 +470,22 @@ system_package_target() {
 }
 
 npm_command() {
-    (cd / && npm_config_logs_max=0 npm_config_update_notifier=false npm "$@")
+    local runner=npm
+    if [[ ${distro:-} == omarchy ]]; then
+        local PATH=/usr/bin:/bin
+        runner=/usr/bin/npm
+        [[ -x "$runner" && -x /usr/bin/node ]] || return 1
+    fi
+    (cd / && npm_config_logs_max=0 npm_config_update_notifier=false "$runner" "$@")
 }
 
 go_command() {
-    (cd / && GOTOOLCHAIN=local GOTELEMETRY=off go "$@")
+    if [[ ${distro:-} == omarchy ]]; then
+        [[ -x /usr/bin/go ]] || return 1
+        (cd / && PATH=/usr/bin:/bin GOTOOLCHAIN=local GOTELEMETRY=off /usr/bin/go "$@")
+    else
+        (cd / && GOTOOLCHAIN=local GOTELEMETRY=off go "$@")
+    fi
 }
 
 user_cache_target() {
@@ -606,7 +674,20 @@ collect_cleanup() {
     else
         printf '  Go build cache: no eligible system-drive target\n'
     fi
-    if [[ -n "$dnf" ]] &&
+    if [[ ${distro:-} == omarchy ]]; then
+        if config=$(timeout 5s pacman-conf CacheDir 2>/dev/null) && [[ -n "$config" ]]; then
+            while IFS= read -r target; do
+                [[ "$target" == /* ]] || continue
+                usage='outside the system drive or unverified'
+                if on_system_drive "$target"; then
+                    usage='on the system drive'
+                fi
+                show_size "Pacman cache $target ($usage, report only)" "$target"
+            done <<< "$config"
+        else
+            printf '  Pacman cache locations: unavailable\n'
+        fi
+    elif [[ -n "$dnf" ]] &&
         config=$(LC_ALL=C timeout 8s "$dnf" "--setopt=logdir=$dnf_state" \
             "--setopt=cachedir=$dnf_state/cache" --no-plugins --dump-main-config 2>/dev/null) &&
         target=$(sed -nE 's/^system_cachedir[[:space:]]*=[[:space:]]*(.*)$/\1/p' <<< "$config") &&
@@ -652,13 +733,18 @@ run_system_tasks() {
     local firewall_details=$1 cache=$2 status=0
     local -a sudo_command=(sudo)
 
-    if [[ -n "$cache" ]] && ! system_package_target "$cache"; then
+    if [[ -n "$cache" ]] &&
+        { [[ ${distro:-} == omarchy ]] || ! system_package_target "$cache"; }; then
         warn 'Fedora package cache is no longer eligible.'
         cache=
         status=1
     fi
-    if (( firewall_details )) && ! have firewall-cmd; then
-        warn 'Detailed firewall rules unavailable (firewall-cmd missing).'
+    local firewall_tool=firewall-cmd
+    if [[ ${distro:-} == omarchy ]]; then
+        firewall_tool=ufw
+    fi
+    if (( firewall_details )) && ! have "$firewall_tool"; then
+        warn "Detailed firewall rules unavailable ($firewall_tool missing)."
         firewall_details=0
         status=1
     fi
@@ -673,15 +759,20 @@ run_system_tasks() {
         sudo_command+=(-n)
     fi
 
-    if (( firewall_details )) && [[ -n "$cache" ]]; then
+    if (( firewall_details )) && [[ "$firewall_tool" == ufw ]]; then
+        printf '\nDetailed UFW status\n'
+        "${sudo_command[@]}" -- /usr/bin/timeout 15s /usr/bin/ufw status verbose || status=1
+    elif [[ -n "$cache" ]]; then
         # Send only fixed system commands through sudo. Keep all user cleanup
         # in the invoking process, and do not depend on sudo timestamp caching.
         # shellcheck disable=SC2016
         "${sudo_command[@]}" -- /usr/bin/bash -p -c '
             PATH=/usr/sbin:/usr/bin
             status=0
-            printf "\nDetailed firewall rules\n"
-            /usr/bin/timeout 15s /usr/bin/firewall-cmd --list-all-zones || status=1
+            if (( $1 )); then
+                printf "\nDetailed firewall rules\n"
+                /usr/bin/timeout 15s /usr/bin/firewall-cmd --list-all-zones || status=1
+            fi
             if [[ -e /system-update || -L /system-update ||
                 -e /etc/system-update || -L /etc/system-update ]]; then
                 printf "Warning: Fedora package cache skipped during a staged update.\n" >&2
@@ -693,15 +784,10 @@ run_system_tasks() {
                 status=1
             fi
             exit "$status"
-        ' || status=1
-    elif (( firewall_details )); then
+        ' maintenance-system-tasks "$firewall_details" || status=1
+    else
         printf '\nDetailed firewall rules\n'
         "${sudo_command[@]}" -- /usr/bin/timeout 15s /usr/bin/firewall-cmd --list-all-zones || status=1
-    elif "${sudo_command[@]}" -- "$dnf" --no-plugins \
-        "--setopt=cachedir=$cache" "--setopt=system_cachedir=$cache" clean packages; then
-        printf '  Cleaned Fedora downloaded packages\n'
-    else
-        status=1
     fi
     if (( status )); then
         warn 'One or more requested system tasks failed or were unavailable.'
@@ -744,7 +830,7 @@ run_cleanup() {
     fi
     if (( docker_ready )); then
         if ! docker_cache_eligible ||
-            ! docker --context default buildx prune --builder default --filter 'until=168h' --force; then
+            ! "${docker_bin:-docker}" --context default buildx prune --builder default --filter 'until=168h' --force; then
             warn 'Docker build cache cleanup failed or the builder changed.'
             failures=1
         fi
@@ -753,7 +839,7 @@ run_cleanup() {
 }
 
 main() {
-    local tool before after status=0 answer
+    local tool before after status=0 answer docker_bin=docker
     parse_args "$@" || return "$?"
     if (( apply && ! dry_run && EUID == 0 )); then
         warn 'Run cleanup as your normal user. The Fedora package-cache step invokes sudo.'
@@ -766,8 +852,12 @@ main() {
         fi
     done
     root_key=$(filesystem_key /) || root_key=
+    distro=$(sed -nE 's/^ID="?([a-z0-9_-]+)"?$/\1/p' /etc/os-release 2>/dev/null)
+    if [[ "$distro" == omarchy ]]; then
+        docker_bin=/usr/bin/docker
+    fi
     dnf=
-    if grep -Eq '^ID=("fedora"|fedora)$' /etc/os-release 2>/dev/null && [[ -x /usr/bin/dnf5 ]]; then
+    if [[ "$distro" == fedora && -x /usr/bin/dnf5 ]]; then
         if dnf_state=$(mktemp -d --tmpdir maintenance.dnf.XXXXXXXX); then
             dnf=/usr/bin/dnf5
             trap 'rm -rf -- "$dnf_state"' EXIT

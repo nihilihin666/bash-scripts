@@ -36,15 +36,15 @@ main requirements, not an exhaustive list of Linux utilities.
 
 | Script | Purpose and requirements | Privileges, changes, and output |
 | --- | --- | --- |
-| [image.sh](image.sh) | Process static JPEG, PNG, and WebP images with ImageMagick and exiv2. Can install dependencies on Ubuntu/Fedora. | Normal user; installation may need sudo. Results/backups under `$HOME/bash-scripts-output/image/<timestamp>/`. Supports `--inspect`, `--dry-run`, and `--no-install`. |
+| [image.sh](image.sh) | Process static JPEG, PNG, and WebP images with ImageMagick and exiv2. Can install dependencies on Ubuntu, Fedora, and Omarchy. | Normal user; installation may need sudo. Results/backups under `$HOME/bash-scripts-output/image/<timestamp>/`. Supports `--inspect`, `--dry-run`, and `--no-install`. |
 | [files-to-dash-case.sh](files-to-dash-case.sh) | Rename files, optionally recursively, with lowercase/camel-case conversion. | Normal user with write access. Renames in place, skips existing destinations, and attempts rollback on failure. No persistent undo map. |
 | [randomise-filenames.sh](randomise-filenames.sh) | Recursively randomise filenames or restore them with an undo map. | Normal user with write access. Renames in place; saves maps under `$HOME/bash-scripts-output/` by default. |
-| [youtube-download.sh](youtube-download.sh) | Download video or MP3 audio using Python, pipx, ffmpeg, and yt-dlp; installs missing dependencies through supported package managers. | Run as normal user; system dependency installation may need sudo. Saves media under `$HOME/bash-scripts-output/youtube-downloaded/`. Optional browser cookies provide authentication. |
+| [youtube-download.sh](youtube-download.sh) | Download video or MP3 audio using Python, ffmpeg, and yt-dlp. Reuses an existing yt-dlp and uses Omarchy packages or pipx when installation is needed. | Run as normal user; system dependency installation may need sudo. Saves media under `$HOME/bash-scripts-output/youtube-downloaded/`. Optional browser cookies provide authentication. |
 | [ssh.sh](ssh.sh) | Start/reuse ssh-agent and load a key; requires OpenSSH client tools. | Normal user. Uses `$HOME/.ssh/agent.env`; defaults to the `id_ed25519` key in `$HOME/.ssh`. |
-| [system-info.sh](system-info.sh) | Collect best-effort Linux diagnostics; attempts to install missing tools using apt/dnf. | Normal user; installation may need sudo. Console output; `--print-all` writes `$HOME/bash-scripts-output/system-info.txt`. |
-| [codex-update.sh](codex-update.sh) | Update Codex through npm; requires npm and network access. | Must run without root/sudo. Uses a writable npm prefix, falling back to `$HOME/.local`; reports any PATH changes needed. |
-| [t3code.sh](t3code.sh) | Install/update and launch an extracted Linux T3 Code AppImage. Can install missing helper tools on supported apt/dnf systems. | Normal user; dependency installation may need sudo. Uses `$HOME/.local/opt/t3code` and `$HOME/.local/bin/t3code`. Network needed for installation/update. |
-| [other/dir-tree.sh](other/dir-tree.sh) | Recursively list a directory using find or tree. | Normal user. Console output; `--tree` can install missing tree using apt/dnf with sudo. |
+| [system-info.sh](system-info.sh) | Collect best-effort Linux diagnostics; can install missing tools through apt, dnf, or Omarchy. | Normal user; installation may need sudo. Console output; `--print-all` writes `$HOME/bash-scripts-output/system-info.txt`. |
+| [codex-update.sh](codex-update.sh) | Update Codex through its active Omarchy mise provider or user npm. | Must run without root/sudo. Uses a writable npm prefix, falling back to `$HOME/.local`; reports any PATH changes needed. |
+| [t3code.sh](t3code.sh) | Install/update and launch an extracted Linux T3 Code AppImage. Can install missing helper tools through apt, dnf, or Omarchy. | Normal user; dependency installation may need sudo. Uses `$HOME/.local/opt/t3code` and `$HOME/.local/bin/t3code`. Network needed for installation/update. |
+| [other/dir-tree.sh](other/dir-tree.sh) | Recursively list a directory using find or tree. | Normal user. Console output; `--tree` can install missing tree through apt, dnf, or Omarchy. |
 | [other/file-contents.sh](other/file-contents.sh) | Combine text files below a directory, skipping selected generated/binary content. | Normal user. Prints to stdout or writes the explicitly supplied output filename inside the input directory. |
 | [test-bash-scripts.sh](test-bash-scripts.sh) | Discover Bash syntax, ShellCheck, and ordinary Python unittest checks recursively. Requires Bash, Python 3, and ShellCheck. | Normal user; terminal results, no installation or persistent report. Runtime exclusions use `.test-runner-ignore` markers. |
 | [update-bash-scripts.sh](update-bash-scripts.sh) | Download the latest default-branch version of this repository over public HTTPS. Requires Git and network access. | Normal user; updates this directory, without a GitHub login. Plain folder copies are backed up under `$HOME/bash-scripts-output/repository-backups/` before replacement. |
@@ -59,8 +59,16 @@ Fedora-specific scripts:
 | [os/fedora/fedora-update-all.sh](os/fedora/fedora-update-all.sh) | Update dnf packages, available Flatpak/Snap installations, and firmware through fwupdmgr. | Root for real updates. Requires at least 10% and 10 GB (10 billion bytes) available on `/`. If either minimum is missed, free space on `/` and rerun. Supports `--dry-run`. Use `--skip-reboot-check` to omit package and firmware restart checks. Some firmware updates require a full shutdown and power-on. The script never restarts the computer automatically. |
 | [os/fedora/setup/fedora-setup-01-base.sh](os/fedora/setup/fedora-setup-01-base.sh) | Install base packages, third-party repositories, applications, and shell tools. | Run through sudo from your normal account. Modifies system configuration and the invoking user's environment. Supports `--dry-run`. |
 | [os/fedora/setup/fedora-setup-02-kde-settings.sh](os/fedora/setup/fedora-setup-02-kde-settings.sh) | Configure Fedora KDE Plasma 6 Wayland preferences, with optional window/panel settings and Yakuake installation. | Logged-in desktop user, without sudo. Optional Yakuake installation uses sudo. Supports `--dry-run`. |
-| [os/fedora/setup/fedora-setup-02-xfce-settings.sh](os/fedora/setup/fedora-setup-02-xfce-settings.sh) | Configure XFCE preferences, keyboard/session behavior, and optional panel/background settings. | Logged-in desktop user with sudo available for system changes. Supports `--dry-run`; some keyboard behavior is X11-specific. |
+| [os/fedora/setup/fedora-setup-02-xfce-settings.sh](os/fedora/setup/fedora-setup-02-xfce-settings.sh) | Configure XFCE preferences, both-Alt keyboard layout switching on X11, and optional panel/background settings. | Logged-in desktop user with sudo available for system changes. Supports `--dry-run`; some keyboard behavior is X11-specific. |
 | [os/fedora/setup/fedora-setup-03-dev.sh](os/fedora/setup/fedora-setup-03-dev.sh) | Install Docker, Jujutsu (jj), and development tools, with optional language and GUI tools. | Run through sudo from your normal account. Changes packages, repositories, and development configuration. Supports `--dry-run`. |
+
+Omarchy-specific scripts:
+
+| Script | Purpose | Privileges and changes |
+| --- | --- | --- |
+| [os/omarchy/omarchy-update-all.sh](os/omarchy/omarchy-update-all.sh) | Run Omarchy's system update, then offer firmware updates. | Normal user. Omarchy handles sudo. Supports `--dry-run`. |
+| [os/omarchy/setup/omarchy-setup-01-base.sh](os/omarchy/setup/omarchy-setup-01-base.sh) | Add missing KeePassXC and browsers, offer Restic, set the screensaver to 30 minutes idle and lock to 40 minutes idle, and offer a Plymouth disk-unlock keypad fix. | Normal user with Python 3. Package operations and the optional Limine boot-image rebuild may require sudo. Supports `--dry-run`. |
+| [os/omarchy/setup/omarchy-setup-02-dev.sh](os/omarchy/setup/omarchy-setup-02-dev.sh) | Add missing Jujutsu and ShellCheck, check Jujutsu identity, and report existing Omarchy development tools. | Normal user. Omarchy handles package installation privileges. Supports `--dry-run`. |
 
 ## Common examples
 
@@ -72,16 +80,20 @@ Preview all maintenance actions or apply them after reviewing the plan.
 ```
 
 The report warns below 10% available space and when the last recorded
-successful Fedora package upgrade was more than 72 hours ago. Bash, Python 3,
+successful Fedora or Omarchy package upgrade was more than 72 hours ago. Bash, Python 3,
 GNU coreutils, and `findmnt` are required. Individual checks depend on the
 installed tools and permissions. Fedora with DNF5 supports package history
-and downloaded-package cleanup. Ubuntu and Arch-based systems use the
-portable checks and applicable user-cache cleanup.
+and downloaded-package cleanup. Omarchy reports completed full upgrades from
+the configured pacman log, reboot markers, and pacman cache sizes. Package
+history cannot confirm whether Omarchy migrations or boot checks completed.
+Other distros use the portable checks and applicable user-cache cleanup.
 
 Use `--apply` for npm, Go, and Fedora package caches only. Add
 `--t3-releases` or `--docker-build-cache` to select either optional action
 individually. Go cleanup uses only build-cache flags and skips cache shards
 with unexpected contents. Fedora package cleanup skips staged offline updates.
+Omarchy's pacman caches are report-only. Its npm and Go checks use system
+executables to avoid triggering mise installations during inspection.
 T3 Code cleanup requires Python 3.11 and `lsof`. It retains active and
 referenced releases plus one older extraction. Docker cleanup only targets
 unused build cache older than seven days on a verified local default builder.
@@ -89,9 +101,10 @@ unused build cache older than seven days on a verified local default builder.
 system tasks. Journal and Flatpak information are report-only. The script does not
 perform updates, alter firewall rules, run scrubs, or remove personal files.
 
-The default firewall report lists status, active zones, and listeners without
-requesting protected zone rules. Add `--firewall-details` to read the full zone
-rules through terminal sudo. With `--apply` or `--apply-all`, the rule query and
+The default firewall report lists firewalld status and active zones on Fedora,
+UFW service status on Omarchy, and listening ports on both. Add
+`--firewall-details` to read the firewalld zone rules or verbose UFW status
+through terminal sudo. With `--apply` or `--apply-all`, the rule query and
 any selected Fedora package-cache cleanup share one sudo invocation. Dry runs
 preview the request without invoking sudo.
 
@@ -211,6 +224,111 @@ unofficial `aldantanneo/jj-vcs` COPR repository recommended by the
 Package installations receive updates through DNF. Installation failures stop
 setup; rerun after resolving the reported package or repository error.
 The script does not configure your JJ identity or initialize existing projects.
+
+## Omarchy updates
+
+Run `./os/omarchy/omarchy-update-all.sh` as your normal user. It runs
+`omarchy update -y` with Omarchy's unattended prompts setting, so the system
+update finishes without prompting to reboot. After a successful update, it
+asks before checking for and installing firmware updates. Follow any restart
+instructions from Omarchy or the firmware updater. Use `--dry-run` to preview
+both steps without running them.
+
+## Omarchy setup
+
+After a fresh install, update through Omarchy first. Preview and run the base
+script as your normal user. Run the independent dev script when you want the
+development tools. Examples below are from the repository root.
+
+```bash
+./os/omarchy/setup/omarchy-setup-01-base.sh --dry-run
+./os/omarchy/setup/omarchy-setup-01-base.sh
+./os/omarchy/setup/omarchy-setup-02-dev.sh --dry-run
+./os/omarchy/setup/omarchy-setup-02-dev.sh
+```
+
+The base script installs GIMP, Krita, Geany, smartmontools, and Midnight
+Commander (`mc`) if missing. It offers Kdenlive for video editing, qBittorrent,
+and Signal Desktop, all defaulting to No.
+
+The base script disables Caps Lock in Hyprland, including Shift + Caps Lock
+Compose, and keeps Left Alt + Right Alt available for switching layouts.
+It preserves your layout list. To undo the change, remove the marked block
+from `input.lua` or restore the backup printed by setup.
+
+The base script installs Micro if missing and sets it as the default editor
+for the Omarchy launcher without a prompt. To undo the change, select another
+editor in Omarchy or restore the editor state backup printed by the script.
+The setup also adds a user-local **Micro (Omarchy)** launcher for Markdown and
+plain text and makes it the default for Markdown double-clicks. To restore the
+previous Markdown handler, run `xdg-mime default <previous-desktop-id> text/markdown`
+using the ID printed by setup, or choose another default in your file manager.
+
+The base script skips installed native packages. After browser installation, it
+offers once to make native Helium the default browser and defaults to No. It
+skips the prompt when Helium is already the default or the prompt was answered.
+Remove `${XDG_STATE_HOME:-$HOME/.local/state}/bash-scripts/helium-default-answered`
+to show the prompt again when another browser is the default. If only a Flatpak copy is
+detected, it asks before installing a native copy alongside it. Restic and
+OpenRGB (for lighting on supported RGB devices) are offered if missing and default to No.
+Dolphin and Double Commander (Qt 6) are also offered separately and default to No.
+After those prompts, choose Nautilus, Dolphin, or Double Commander as your
+default file manager, or press Enter to skip. The choice sets the folder MIME
+default for your user and makes Super + Shift + F open your home folder with
+that default. The script backs up an existing `bindings.lua` before editing it
+and prints the backup path. To undo the change, restore that backup (or remove
+the added binding), then select your previous folder default with `xdg-mime`.
+The script backs up `~/.config/omarchy/shell.json` next to the file
+before setting `idle.screensaver` to 1800 seconds and `idle.lock` to 2400
+seconds. Both timers count from the last activity. A missing config is
+initialized from the packaged defaults. To undo the change, restore the backup
+printed by the script or edit the timings in Omarchy's shell config.
+If Stay Awake is active, the script reports it. Run
+`omarchy toggle idle allow-idle` when you want the idle lock to take effect.
+
+For browser integration, use native builds and enable Browser Integration in
+KeePassXC. Select Firefox and Brave there, install the official KeePassXC-Browser
+extension in each profile, then connect it to your unlocked database.
+
+- **LibreWolf:** If it does not connect, check its Firefox-format manifest
+  location. KeePassXC documents `~/.librewolf/native-messaging-hosts` and
+  `$XDG_CONFIG_HOME/librewolf/native-messaging-hosts` for newer versions.
+- **Helium:** Its upstream tracker reports
+  `${XDG_CONFIG_HOME:-$HOME/.config}/net.imput.helium/NativeMessagingHosts`
+  as a custom Chromium-format manifest location.
+- **Zen:** Start with KeePassXC's Firefox integration and the native Zen
+  package. If connection fails, check the installed build's manifest lookup
+  before adding a custom location.
+
+See the [KeePassXC troubleshooting guide](https://github.com/keepassxreboot/keepassxc-browser/wiki/Troubleshooting-guide)
+and [Helium integration report](https://github.com/imputnet/helium/issues/2952).
+
+After installing browsers, the base script enables a systemd watch that removes Omarchy's generated
+`color.json` theme policies for Chromium and browsers that share its policy
+directory, including Helium, as well as Brave, Chrome, and Edge. This step may
+use sudo. Other policy files and customized `color.json` files are preserved.
+The cleanup runs immediately, at boot, and when Omarchy rewrites those files.
+Fully quit and reopen an affected browser if it still shows a managed theme.
+To turn the cleanup off, run
+`sudo systemctl disable --now bash-scripts-browser-theme-policy.path bash-scripts-browser-theme-policy.service`.
+A subsequent Omarchy theme change can then restore browser color sync.
+
+The base script also offers to make the numeric keypad enter digits at the
+Plymouth disk-unlock prompt even with Num Lock off. The prompt defaults to No.
+If accepted, the script backs up `/etc/vconsole.conf`, adds `numpad:mac` to
+`XKBOPTIONS`, and rebuilds the Limine boot image with sudo. It skips an
+existing keypad option. The change takes effect on the next boot. It applies
+to Plymouth disk unlock, and the Num Lock LED can still be off.
+
+If the rebuild fails, the script restores the original file and attempts a
+recovery rebuild. Resolve any reported recovery failure before rebooting.
+To undo a successful change, restore the backup printed by the script to
+`/etc/vconsole.conf` with sudo and run `sudo limine-mkinitcpio` again.
+
+The dev script checks for Jujutsu identity outside the current repository.
+If needed, set it with `jj config set --user user.name "Your Name"` and
+`jj config set --user user.email "you@example.com"`. Omarchy continues to
+manage Docker, Compose, and mise-provided tools such as Codex and GitHub CLI.
 
 ## T3 Code launcher
 

@@ -116,6 +116,45 @@ os.statvfs = statvfs
                 )
                 self.assertIn(f"{expected} last Fedora package upgrade", result.stdout)
 
+    def test_omarchy_history_uses_only_completed_full_upgrades(self):
+        logfile = self.home / "custom pacman.log"
+        logfile.write_text(
+            "[2020-01-01T10:00:00+0100] [PACMAN] starting full system upgrade\n"
+            "[2020-01-01T10:00:01+0100] [ALPM] transaction started\n"
+            "[2020-01-01T10:01:00+0100] [ALPM] transaction completed\n"
+            "[2020-01-02T10:00:00+0100] [PACMAN] starting full system upgrade\n"
+            "[2020-01-02T10:00:01+0100] [ALPM] transaction started\n"
+            "[2020-01-03T10:00:00+0100] [PACMAN] Running 'pacman -S editor'\n"
+            "[2020-01-03T10:00:01+0100] [ALPM] transaction started\n"
+            "[2020-01-03T10:00:02+0100] [ALPM] transaction completed\n"
+            "[2020-01-04T10:00:00+0100] [PACMAN] starting full system upgrade\n"
+        )
+        self.mock("pacman-conf", '[[ "$*" == LogFile ]] && printf "%s\\n" "$LOGFILE"')
+        result = self.bash("omarchy_update_age", LOGFILE=str(logfile))
+        self.assertIn("WARNING last completed Omarchy package upgrade: 2020-01-01", result.stdout)
+        logfile.write_text("[2020-01-04T10:00:00+0100] [PACMAN] starting full system upgrade\n")
+        self.bash("omarchy_update_age", LOGFILE=str(logfile), expected=1)
+
+    def test_omarchy_ufw_report_and_report_only_pacman_caches(self):
+        self.mock("systemctl", '[[ "$*" == "is-active ufw.service" ]] && echo active')
+        self.mock("pacman-conf", '[[ "$*" == CacheDir ]] && printf "%s\\n" "/cache one" /other/cache')
+        self.mock("sudo", 'printf "%s\\n" "$*"')
+        result = self.bash("""
+distro=omarchy
+include_t3=0 include_docker=0 yes=1
+have() { [[ "$1" == ufw || "$1" == sudo ]]; }
+on_system_drive() { [[ "$1" == '/cache one' ]]; }
+show_size() { printf '%s\\n' "$1"; }
+firewall_report
+collect_cleanup
+[[ -z "$package_cache" ]] || exit 99
+run_system_tasks 1 "$package_cache"
+""")
+        self.assertIn("UFW service: active", result.stdout)
+        self.assertIn("Pacman cache /cache one (on the system drive, report only)", result.stdout)
+        self.assertIn("Pacman cache /other/cache (outside the system drive or unverified, report only)", result.stdout)
+        self.assertIn("-n -- /usr/bin/timeout 15s /usr/bin/ufw status verbose", result.stdout)
+
     def test_older_dnf_text_history_checks_status_and_package_actions(self):
         dnf = self.mock("dnf5", """
 case "$*" in
@@ -226,13 +265,28 @@ yes=1
 have() { :; }
 system_package_target() { [[ "$1" == /var/cache/libdnf5 ]]; }
 sudo() {
-    [[ $# == 6 && "$1" == -n && "$2" == -- && "$3" == /usr/bin/bash &&
-       "$4" == -p && "$5" == -c ]] || return 78
+    [[ $# == 8 && "$1" == -n && "$2" == -- && "$3" == /usr/bin/bash &&
+       "$4" == -p && "$5" == -c && "$8" == 1 ]] || return 78
     [[ "$6" == *'firewall-cmd --list-all-zones'* &&
        "$6" == *'--setopt=system_cachedir=/var/cache/libdnf5 clean packages'* ]] || return 79
     printf 'sudo call\\n'
 }
 run_system_tasks 1 /var/cache/libdnf5
+""")
+        self.assertEqual(result.stdout, "sudo call\n")
+
+    def test_standalone_fedora_cleanup_rechecks_staged_updates_inside_sudo(self):
+        result = self.bash("""
+yes=1
+have() { :; }
+system_package_target() { [[ "$1" == /var/cache/libdnf5 ]]; }
+sudo() {
+    [[ $# == 8 && "$3" == /usr/bin/bash && "$8" == 0 &&
+       "$6" == *'/system-update'* &&
+       "$6" == *'--setopt=system_cachedir=/var/cache/libdnf5 clean packages'* ]] || return 79
+    printf 'sudo call\\n'
+}
+run_system_tasks 0 /var/cache/libdnf5
 """)
         self.assertEqual(result.stdout, "sudo call\n")
 
@@ -307,7 +361,7 @@ run_cleanup
 """, expected=1)
         self.assertIn("npm package cache cleanup failed", result.stderr)
         self.assertIn("go args: clean -cache", result.stdout)
-        self.assertIn("sudo args: -n -- /usr/bin/dnf5", result.stdout)
+        self.assertIn("sudo args: -n -- /usr/bin/bash -p -c", result.stdout)
         self.assertIn("docker args: --context default buildx prune --builder default --filter until=168h --force",
                       result.stdout)
 

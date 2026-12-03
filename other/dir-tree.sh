@@ -95,6 +95,9 @@ ensure_tree() {
         fedora)
             sudo dnf install -y tree
             ;;
+        omarchy)
+            omarchy pkg add tree
+            ;;
         *)
             echo "Unsupported OS: $os_id" >&2
             echo "Please install 'tree' manually." >&2
