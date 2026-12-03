@@ -1,5 +1,7 @@
-"""Agent state parsing with private Unix sockets and mocked SSH commands."""
+"""SSH agent setup and state tests with private Unix sockets and mocked commands."""
+import os
 import socket
+import unittest
 
 from support import ScriptTest
 
@@ -18,6 +20,60 @@ class AgentTests(ScriptTest):
     def saved_state(self, mode=0o600):
         self.state.write_text(f'SSH_AUTH_SOCK={self.sock_path}\nSSH_AGENT_PID=123\n')
         self.state.chmod(mode)
+
+    def set_distro(self, os_id):
+        (self.work / 'os-release').write_text(f'ID={os_id}\n')
+        self.command('grep', '''
+if [[ "${!#}" == /etc/os-release ]]; then
+    set -- "${@:1:$#-1}" "$PWD/os-release"
+fi
+exec /usr/bin/grep "$@"
+''')
+
+    @unittest.skipIf(os.geteuid() == 0, 'Omarchy setup requires a desktop user')
+    def test_omarchy_uses_builtin_setup_and_prints_relogin_notice(self):
+        self.set_distro('"omarchy"')
+        self.command('omarchy', '''
+[[ "$#" == 3 && "$*" == "setup security ssh-agent" ]] || exit 98
+echo 'Log out and back in to make the SSH agent available everywhere.'
+''')
+        notice = 'Log out and back in to make the SSH agent available everywhere.\n'
+        result = self.bash('ssh.sh', 'main')
+        self.assertEqual(result.stdout, notice)
+        result = self.bash('ssh.sh', 'main --key missing --print-env')
+        self.assertEqual(result.stdout, '')
+        self.assertEqual(result.stderr, notice)
+        self.assertFalse(self.state.exists())
+
+    @unittest.skipIf(os.geteuid() == 0, 'Omarchy setup requires a desktop user')
+    def test_omarchy_setup_failure_propagates(self):
+        self.set_distro('omarchy')
+        self.command('omarchy', 'echo "socket activation failed" >&2\nexit 7\n')
+        result = self.bash('ssh.sh', 'main', expected=7)
+        self.assertEqual(result.stdout, '')
+        self.assertEqual(result.stderr, 'socket activation failed\n')
+        self.assertFalse(self.state.exists())
+
+    def test_fedora_loads_requested_key_and_prints_shell_exports(self):
+        self.set_distro('fedora')
+        self.command('omarchy', 'touch "$HOME/../forbidden-calls"\nexit 99\n')
+        self.saved_state()
+        key = self.ssh / 'work key'
+        key.touch()
+        result = self.bash('ssh.sh', '''
+ssh-keygen() {
+    [[ "$1" == -lf && "$2" == "$HOME/.ssh/work key" ]] || return 98
+    echo '256 SHA256:work mock'
+}
+ssh-add() {
+    if [[ "$1" == -l ]]; then return 1; fi
+    [[ "$1" == "$HOME/.ssh/work key" ]] || return 98
+    touch "$HOME/key-loaded"
+}
+main --key 'work key' --print-env
+''')
+        self.assertEqual(result.stdout, f'export SSH_AUTH_SOCK={self.sock_path} SSH_AGENT_PID=123\n')
+        self.assertTrue((self.home / 'key-loaded').exists())
 
     def test_saved_agent_accepts_loaded_or_empty_but_rejects_unreachable(self):
         self.saved_state()

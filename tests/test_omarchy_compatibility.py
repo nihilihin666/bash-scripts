@@ -4,6 +4,7 @@ from support import ScriptTest
 
 class OmarchyCompatibilityTests(ScriptTest):
     def test_existing_packaged_downloader_skips_pipx_and_self_update(self):
+        self.command('ffmpeg', 'exit 99')
         self.command('yt-dlp', 'exit 99')
         self.command('pacman', '[[ "$1" == -Qo ]]')
         result = self.bash('youtube-download.sh', '''

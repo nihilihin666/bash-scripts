@@ -40,7 +40,7 @@ main requirements, not an exhaustive list of Linux utilities.
 | [files-to-dash-case.sh](files-to-dash-case.sh) | Rename files, optionally recursively, with lowercase/camel-case conversion. | Normal user with write access. Renames in place, skips existing destinations, and attempts rollback on failure. No persistent undo map. |
 | [randomise-filenames.sh](randomise-filenames.sh) | Recursively randomise filenames or restore them with an undo map. | Normal user with write access. Renames in place; saves maps under `$HOME/bash-scripts-output/` by default. |
 | [youtube-download.sh](youtube-download.sh) | Download video or MP3 audio using Python, ffmpeg, and yt-dlp. Reuses an existing yt-dlp and uses Omarchy packages or pipx when installation is needed. | Run as normal user; system dependency installation may need sudo. Saves media under `$HOME/bash-scripts-output/youtube-downloaded/`. Optional browser cookies provide authentication. |
-| [ssh.sh](ssh.sh) | Start/reuse ssh-agent and load a key; requires OpenSSH client tools. | Normal user. Uses `$HOME/.ssh/agent.env`; defaults to the `id_ed25519` key in `$HOME/.ssh`. |
+| [ssh.sh](ssh.sh) | Enable Omarchy’s session SSH agent or use OpenSSH client tools to load a key on Fedora and other systems. | Normal user. Omarchy requires a new login. Other systems use `$HOME/.ssh/agent.env` and default to `$HOME/.ssh/id_ed25519`. |
 | [system-info.sh](system-info.sh) | Collect best-effort Linux diagnostics; can install missing tools through apt, dnf, or Omarchy. | Normal user; installation may need sudo. Console output; `--print-all` writes `$HOME/bash-scripts-output/system-info.txt`. |
 | [codex-update.sh](codex-update.sh) | Update Codex through its active Omarchy mise provider or user npm. | Must run without root/sudo. Uses a writable npm prefix, falling back to `$HOME/.local`; reports any PATH changes needed. |
 | [t3code.sh](t3code.sh) | Install/update and launch an extracted Linux T3 Code AppImage. Can install missing helper tools through apt, dnf, or Omarchy. | Normal user; dependency installation may need sudo. Uses `$HOME/.local/opt/t3code` and `$HOME/.local/bin/t3code`. Network needed for installation/update. |
@@ -121,7 +121,18 @@ Write resized results while keeping source images:
 ./bash-scripts/image.sh --no-install --max-width 1920 "$HOME/Pictures"
 ```
 
-Load an SSH key and import the agent environment into the current shell:
+On Omarchy, enable the SSH agent for terminals and desktop apps:
+
+```bash
+./bash-scripts/ssh.sh
+```
+
+Log out and back in afterward. Omarchy handles key passphrase prompts through the
+desktop session. On Omarchy, `--key` is ignored and `--print-env` sends setup
+messages to stderr and emits no shell exports.
+
+On Fedora and other systems, load an SSH key and import the agent environment
+into the current shell:
 
 ```bash
 eval "$(./bash-scripts/ssh.sh --print-env)"
