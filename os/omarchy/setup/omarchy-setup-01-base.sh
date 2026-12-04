@@ -15,6 +15,7 @@ Install Geany if missing, and offer qBittorrent and Signal Desktop.
 Install smartmontools for drive-health diagnostics if missing.
 Install Midnight Commander (mc) if missing.
 Disable Caps Lock in Hyprland and retain both-Alts layout switching.
+Enable click-to-focus in Hyprland.
 Optionally configure the keypad at Plymouth disk unlock. Run as your normal user.
 
   --dry-run   Show planned changes without prompting or writing.
@@ -480,12 +481,12 @@ keep_browser_theme_policies_off() (
   printf '[done] Omarchy browser theme policy cleanup is active.\n'
 )
 
-verify_hyprland_keyboard() {
+verify_hyprland_input() {
   if [[ -z "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]]; then
     Hyprland --verify-config
     return
   fi
-  local errors options
+  local errors options focus
   hyprctl reload || return 1
   errors=$(hyprctl configerrors) || return 1
   if [[ -n "$errors" ]]; then
@@ -493,24 +494,34 @@ verify_hyprland_keyboard() {
     return 1
   fi
   options=$(hyprctl getoption input:kb_options | sed -n 's/^str: //p')
-  [[ ",$options," == *,caps:none,* && ",$options," == *,grp:alts_toggle,* ]]
+  [[ ",$options," == *,caps:none,* && ",$options," == *,grp:alts_toggle,* ]] || return 1
+  focus=$(hyprctl getoption input:follow_mouse) || return 1
+  grep -Fxq 'int: 0' <<< "$focus" || return 1
+  focus=$(hyprctl getoption input:float_switch_override_focus) || return 1
+  grep -Fxq 'int: 0' <<< "$focus"
 }
 
 configure_keyboard_options() (
   local input="${XDG_CONFIG_HOME:-$HOME/.config}/hypr/input.lua"
   local marker='-- bash-scripts: disable Caps Lock, retain both-Alts layout switching'
+  local focus_override='hl.config({ input = { follow_mouse = 0, float_switch_override_focus = 0 } }) -- bash-scripts: click-to-focus'
   local stage backup=''
+  local keyboard_configured=0 focus_configured=0
   if (( dry_run )); then
-    printf '[plan] Disable Caps Lock and keep both-Alts layout switching in %s.\n' "$input"
+    printf '[plan] Enable click-to-focus, disable Caps Lock, and keep both-Alts layout switching in %s.\n' "$input"
     return 0
   fi
   input=$(realpath -m -- "$input") || return 1
   if [[ -e "$input" && ! -f "$input" ]]; then
-    printf '[failed] Expected a regular keyboard config: %s\n' "$input" >&2
+    printf '[failed] Expected a regular input config: %s\n' "$input" >&2
     return 1
   fi
-  if [[ -f "$input" ]] && grep -Fxq -- "$marker" "$input"; then
-    printf '[skip] The Caps Lock and both-Alts override is already in place.\n'
+  if [[ -f "$input" ]]; then
+    if grep -Fxq -- "$marker" "$input"; then keyboard_configured=1; fi
+    if grep -Fxq -- "$focus_override" "$input"; then focus_configured=1; fi
+  fi
+  if (( keyboard_configured && focus_configured )); then
+    printf '[skip] The Hyprland input overrides are already in place.\n'
     return 0
   fi
   mkdir -p -- "${input%/*}" || return 1
@@ -521,8 +532,9 @@ configure_keyboard_options() (
     cp -p -- "$input" "$backup" && cp -p -- "$input" "$stage" || return 1
     printf '[backup] %s\n' "$backup"
   fi
-  printf '\n%s\n' "$marker" >> "$stage" || return 1
-  cat >> "$stage" <<'LUA' || return 1
+  if (( ! keyboard_configured )); then
+    printf '\n%s\n' "$marker" >> "$stage" || return 1
+    cat >> "$stage" <<'LUA' || return 1
 do
   local options = {}
   for raw_option in (hl.get_config("input.kb_options") or ""):gmatch("[^,]+") do
@@ -538,9 +550,14 @@ do
   hl.config({ input = { kb_options = table.concat(options, ",") } })
 end
 LUA
+  fi
+  if (( ! focus_configured )); then
+    sed -i '/^hl\.config({ input = { follow_mouse = 0 } }) -- bash-scripts: click-to-focus$/d' "$stage" || return 1
+    printf '\n%s\n' "$focus_override" >> "$stage" || return 1
+  fi
   mv -T -- "$stage" "$input" || return 1
-  if ! verify_hyprland_keyboard; then
-    printf '[failed] Could not verify the keyboard options. Restoring the previous config.\n' >&2
+  if ! verify_hyprland_input; then
+    printf '[failed] Could not verify the Hyprland input settings. Restoring the previous config.\n' >&2
     if [[ -n "$backup" ]]; then
       cp -p -- "$backup" "$stage" && mv -T -- "$stage" "$input" || return 1
     else
@@ -551,7 +568,7 @@ LUA
     fi
     return 1
   fi
-  printf '[done] Disabled Caps Lock and kept both-Alts layout switching.\n'
+  printf '[done] Enabled click-to-focus, disabled Caps Lock, and kept both-Alts layout switching.\n'
 )
 
 configure_idle_timers() {

@@ -267,6 +267,12 @@ Compose, and keeps Left Alt + Right Alt available for switching layouts.
 It preserves your layout list. To undo the change, remove the marked block
 from `input.lua` or restore the backup printed by setup.
 
+The base script also enables click-to-focus for tiled and floating windows in
+Hyprland. Moving the pointer over another window leaves the current window
+focused. To restore Omarchy’s
+default focus behavior, remove the line marked `bash-scripts: click-to-focus`
+from `input.lua`.
+
 The base script installs Micro if missing and sets it as the default editor
 for the Omarchy launcher without a prompt. To undo the change, select another
 editor in Omarchy or restore the editor state backup printed by the script.

@@ -80,7 +80,7 @@ main "$@"
     def test_keyboard_options_dry_run_rollback_and_rerun(self):
         config = Path(self.env['XDG_CONFIG_HOME']) / 'hypr/input.lua'
         config.parent.mkdir(parents=True)
-        original = 'hl.config({ input = { kb_layout = "gb" } })\n'
+        original = 'hl.config({ input = { kb_layout = "gb", follow_mouse = 1 } })\n'
         config.write_text(original)
         self.env['HYPRLAND_INSTANCE_SIGNATURE'] = 'mock'
         self.command('hyprctl', '''
@@ -88,6 +88,8 @@ case "$*" in
   reload) exit 0 ;;
   configerrors) [[ ${INVALID_INPUT:-0} == 0 ]] || echo 'invalid input.lua' ;;
   'getoption input:kb_options') echo 'str: caps:none,grp:alts_toggle' ;;
+  'getoption input:follow_mouse') echo "int: ${FOLLOW_MOUSE:-0}" ;;
+  'getoption input:float_switch_override_focus') echo "int: ${FLOAT_FOCUS:-0}" ;;
   *) exit 99 ;;
 esac
 ''')
@@ -98,13 +100,33 @@ esac
         self.bash(BASE, code, 0, expected=1)
         self.assertEqual(config.read_text(), original)
         del self.env['INVALID_INPUT']
+        self.env['FOLLOW_MOUSE'] = '1'
+        self.bash(BASE, code, 0, expected=1)
+        self.assertEqual(config.read_text(), original)
+        del self.env['FOLLOW_MOUSE']
         self.bash(BASE, code, 0)
-        result = self.bash(BASE, code, 0)
-        self.assertIn('override is already in place', result.stdout)
         contents = config.read_text()
+        previous_config, _, _ = contents.rpartition('\nhl.config({ input = { follow_mouse = 0,')
+        self.assertTrue(previous_config.startswith(original))
+        config.write_text(previous_config)
+        self.bash(BASE, code, 0)
+        self.assertEqual(config.read_text(), contents)
+        result = self.bash(BASE, code, 0)
+        self.assertIn('overrides are already in place', result.stdout)
+        self.assertEqual(config.read_text(), contents)
         self.assertTrue(contents.startswith(original))
         self.assertEqual(contents.count('options[#options + 1] = "caps:none"'), 1)
         self.assertIn('options[#options + 1] = "grp:alts_toggle"', contents)
+        self.assertEqual(contents.count('follow_mouse = 0'), 1)
+        old_config = contents.replace(', float_switch_override_focus = 0', '')
+        config.write_text(old_config)
+        self.env['FLOAT_FOCUS'] = '1'
+        self.bash(BASE, code, 0, expected=1)
+        self.assertEqual(config.read_text(), old_config)
+        del self.env['FLOAT_FOCUS']
+        self.bash(BASE, code, 0)
+        self.assertEqual(config.read_text().count('bash-scripts: click-to-focus'), 1)
+        self.assertIn('float_switch_override_focus = 0', config.read_text())
 
     def test_updater_only_offers_firmware_after_system_update_succeeds(self):
         self.command('omarchy', '''
