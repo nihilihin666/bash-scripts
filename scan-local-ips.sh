@@ -8,7 +8,7 @@ readonly default_ports='80,443,1025,3000,3001,3306,4200,4321,5000,5173,5174,5432
 
 usage() {
     cat <<HELP
-Usage: scan-local-ips.sh [--interface IFACE] [--ports [PORT,PORT,...]]
+Usage: $0 [--interface IFACE] [--ports [PORT,PORT,...]]
                          [--identify-as NEW-NAME]
   -h, --help  Show this help.
 
