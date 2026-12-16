@@ -136,3 +136,18 @@ process_supported_file "$file" source.png
         backups = list((self.home / 'bash-scripts-output/image').rglob('source.png'))
         self.assertEqual(len(backups), 1)
         self.assertEqual(backups[0].read_bytes(), b'original image')
+
+    def test_inspection_never_installs_dependencies(self):
+        result = self.bash('image.sh', '''
+imagemagick_available() { return 1; }
+exiv2_available() { return 1; }
+install_missing_packages() { exit 98; }
+main --inspect "$HOME"
+''', expected=1)
+        self.assertIn('Inspection never installs', result.stderr)
+
+    def test_savings_percent_boundaries(self):
+        self.bash('image.sh', '''
+for n in 0 0.1 99.999 100 100.00; do is_percent "$n"; done
+for n in 100.0001 100.9 101 -1; do if is_percent "$n"; then exit 98; fi; done
+''')

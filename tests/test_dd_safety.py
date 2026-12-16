@@ -89,3 +89,64 @@ confirm_and_write
         self.assertEqual((self.home / 'dd-args').read_bytes().split(b'\0')[:-1],
                          [f'if={iso}'.encode(), b'of=/mock/usb', b'bs=4M',
                           b'status=progress', b'conv=fsync'])
+
+    def test_failed_or_partial_discovery_blocks_write(self):
+        for failure in ('lsblk', 'findmnt', 'empty', 'malformed'):
+            with self.subTest(failure=failure):
+                self.bash('os/dd.sh', '''
+failure=$1
+TARGET=/mock/usb
+verify_target() { :; }
+lsblk() { echo "/mock/usb 8:16"; [[ "$failure" != lsblk ]]; }
+findmnt() {
+    case "$failure" in
+        empty) return 0 ;;
+        malformed) echo "broken" ;;
+        *) echo "8:1 /dev/root /"; [[ "$failure" != findmnt ]] ;;
+    esac
+}
+confirm_and_write
+''', failure, stdin='CREATE /mock/usb\n', expected=1)
+
+    def test_mount_table_detects_device_numbers_and_subvolumes(self):
+        self.bash('os/dd.sh', '''
+TARGET=/dev/fixture
+lsblk() { printf '%s\n' '/dev/fixture 8:16' '/dev/fixture1 8:17' '/dev/fixture2 8:18'; }
+findmnt() { printf '%s\n' '8:1 /dev/root /' '8:17 /dev/alias /first' '0:45 /dev/fixture2[/sub] /second'; }
+collect_mounts
+[[ "${MOUNT_POINTS[*]}" == '/first /second' ]]
+[[ "${MOUNT_DEVICES[*]}" == '/dev/fixture1 /dev/fixture2' ]]
+findmnt() { echo '8:1 /dev/root /'; }
+collect_mounts
+[[ ${#MOUNT_POINTS[@]} == 0 ]]
+''')
+
+    def test_swap_and_backing_queries_must_succeed(self):
+        for code in ('lsblk() { return 7; }; verify_no_active_swap',
+                     'swapon() { return 8; }; verify_no_active_swap',
+                     'swapon() { echo /swapfile; }; verify_no_active_swap',
+                     'verify_backing_disk /',
+                     'findmnt() { echo /dev/fake; }; lsblk() { echo "/mock/other disk"; return 7; }; verify_backing_disk /'):
+            with self.subTest(code=code):
+                self.bash('os/dd.sh', '''
+TARGET=/mock/usb
+readlink() { echo "${@: -1}"; }
+lsblk() { echo /mock/usb; }
+swapon() { :; }
+findmnt() { return 7; }
+''' + code, expected=1)
+
+    def test_empty_swap_is_allowed_but_target_backed_swap_file_is_refused(self):
+        setup = '''
+TARGET=/mock/usb
+readlink() { echo "${@: -1}"; }
+lsblk() {
+    if [[ $1 == --inverse ]]; then echo '/mock/usb disk'
+    else echo /mock/usb; fi
+}
+findmnt() { echo '/dev/fixture[/subvolume]'; }
+'''
+        self.bash('os/dd.sh', setup + 'swapon() { :; }; verify_no_active_swap')
+        result = self.bash('os/dd.sh', setup + 'swapon() { echo /swapfile; }; verify_no_active_swap',
+                           expected=1)
+        self.assertIn('contains /swapfile', result.stderr)

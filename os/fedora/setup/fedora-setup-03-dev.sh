@@ -28,6 +28,8 @@ Options:
   -h, --help  Show this help.
 
 Run through sudo from your normal user account.
+Docker conflicts are offered for removal only after checking replacement packages.
+User commands run without inherited root XDG paths or session bus settings.
 EOF
 }
 
@@ -69,7 +71,7 @@ resolve_execution_context() {
   fi
   ORIGINAL_USER="${SUDO_USER:-${USER:-}}"
   [[ -n "$ORIGINAL_USER" ]] || die "could not determine the normal user account."
-  if [[ "$DRY_RUN" -ne 1 && -z "${SUDO_USER:-}" ]]; then
+  if [[ "$DRY_RUN" -ne 1 ]] && { [[ -z "${SUDO_USER:-}" ]] || [[ ! "$(id -u "$ORIGINAL_USER")" =~ ^[1-9][0-9]*$ ]]; }; then
     die "run this script using sudo from a normal user account."
   fi
   ORIGINAL_HOME="$(getent passwd "$ORIGINAL_USER" | cut -d: -f6)"
@@ -148,8 +150,7 @@ is_flatpak_app_installed() {
   flatpak --system info "$app_id" >/dev/null 2>&1 && return 0
   if [[ -n "$ORIGINAL_USER" && "$ORIGINAL_USER" != root ]] \
       && command -v runuser >/dev/null 2>&1; then
-    runuser -u "$ORIGINAL_USER" -- env HOME="$ORIGINAL_HOME" \
-      flatpak --user info "$app_id" >/dev/null 2>&1 && return 0
+    run_as_original_user flatpak --user info "$app_id" >/dev/null 2>&1 && return 0
   fi
   return 1
 }
@@ -173,7 +174,12 @@ ensure_flatpak_app() {
 }
 
 run_as_original_user() {
-  runuser -u "$ORIGINAL_USER" -- env HOME="$ORIGINAL_HOME" "$@"
+  runuser -u "$ORIGINAL_USER" -- env \
+    -u XDG_DATA_HOME -u XDG_CONFIG_HOME -u XDG_CACHE_HOME -u XDG_STATE_HOME \
+    -u XDG_RUNTIME_DIR -u XDG_CONFIG_DIRS -u XDG_DATA_DIRS -u XDG_SESSION_ID \
+    -u DBUS_SESSION_BUS_ADDRESS -u DISPLAY -u WAYLAND_DISPLAY -u XAUTHORITY -u FLATPAK_USER_DIR \
+    -u NPM_CONFIG_USERCONFIG -u npm_config_userconfig -u NPM_CONFIG_CACHE -u npm_config_cache \
+    HOME="$ORIGINAL_HOME" "$@"
 }
 
 ensure_npm_global() {
@@ -325,6 +331,7 @@ install_jujutsu() {
 }
 
 install_docker() {
+  local available pkg
   local docker_pkgs=(docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin)
 
   if command -v docker >/dev/null 2>&1 && rpm -q "${docker_pkgs[@]}" >/dev/null 2>&1; then
@@ -337,11 +344,16 @@ install_docker() {
       ensure_pkg dnf-plugins-core
     fi
     ensure_docker_repo
+    # A successful repoquery can still return no matching packages.
+    for pkg in "${docker_pkgs[@]}"; do
+      is_pkg_installed "$pkg" && continue
+      if ! available="$(dnf -q repoquery --available "$pkg")" ||
+          [[ -z "${available//[[:space:]]/}" ]]; then
+        warn "Could not verify availability of $pkg. Keeping existing packages."
+        return 0
+      fi
+    done
     if ! remove_docker_conflicts_if_approved; then
-      return 0
-    fi
-    if ! dnf -q repoquery --available docker-ce >/dev/null 2>&1; then
-      warn "Docker CE is unavailable for this Fedora release/architecture; skipping Docker installation."
       return 0
     fi
     ensure_pkg "${docker_pkgs[@]}"

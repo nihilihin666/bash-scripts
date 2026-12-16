@@ -11,11 +11,15 @@ Keep Omarchy's managed browser theme policies off with a systemd watch.
 Offer to make native Helium the default browser and choose the default file manager.
 Install Micro if needed and make it the default for Omarchy editing and Markdown.
 Install GIMP and Krita if missing, and offer Kdenlive.
+Offer Blender and verify its CLI and background Python API (bpy) when installed.
+Offer Gwenview and an option to make it the default for common images.
 Install Geany if missing, and offer qBittorrent and Signal Desktop.
 Install smartmontools for drive-health diagnostics if missing.
 Install Midnight Commander (mc) if missing.
 Disable Caps Lock in Hyprland and retain both-Alts layout switching.
 Enable click-to-focus in Hyprland.
+Offer to replace Super+W with a workspace launcher (default No).
+It places Kitty on workspace 4 and leaves the Super+Backtick console alone.
 Optionally configure the keypad at Plymouth disk unlock. Run as your normal user.
 
   --dry-run   Show planned changes without prompting or writing.
@@ -58,8 +62,9 @@ package_installed() {
 }
 
 ask_yes() {
-  local answer
-  printf '%s [y/N] ' "$1" >&2
+  local answer separator=' '
+  [[ "$1" == *$'\n' ]] && separator=''
+  printf '%s%s[y/N] ' "$1" "$separator" >&2
   read -r answer && [[ "${answer,,}" == y || "${answer,,}" == yes ]]
 }
 
@@ -228,6 +233,31 @@ DESKTOP
   printf '[done] Micro (Omarchy) is the default for Markdown.\n'
 )
 
+offer_gwenview_default() {
+  local desktop=org.kde.gwenview.desktop mime
+  local -a types=(image/jpeg image/png image/webp image/gif) pending=()
+  if (( dry_run )); then
+    printf '[plan] If Gwenview is installed, offer to make it the default for JPEG, PNG, WebP, and GIF.\n'
+    return 0
+  fi
+  command -v gwenview >/dev/null 2>&1 || package_installed gwenview || return 0
+  local current
+  for mime in "${types[@]}"; do
+    current=$(xdg-mime query default "$mime") || return 1
+    [[ "$current" == "$desktop" ]] || pending+=("$mime")
+  done
+  (( ${#pending[@]} )) || return 0
+  ask_yes 'Make Gwenview the default image viewer for JPEG, PNG, WebP, and GIF?' || return 0
+  xdg-mime default "$desktop" "${pending[@]}" || return 1
+  for mime in "${pending[@]}"; do
+    if [[ $(xdg-mime query default "$mime") != "$desktop" ]]; then
+      printf '[failed] Could not verify Gwenview as the default for %s.\n' "$mime" >&2
+      return 1
+    fi
+  done
+  printf '[done] Gwenview is the default for JPEG, PNG, WebP, and GIF.\n'
+}
+
 ensure_desktop_package() {
   local name=$1 package=$2 prompt=${3:-} executable=${4:-$2}
   if command -v "$executable" >/dev/null 2>&1 || package_installed "$package"; then
@@ -247,6 +277,23 @@ ensure_desktop_package() {
   else
     printf '[skip] %s was declined.\n' "$name"
   fi
+}
+
+offer_blender() {
+  ensure_desktop_package Blender blender 'Install Blender?' || return 1
+  (( dry_run )) && return 0
+  command -v blender >/dev/null 2>&1 || package_installed blender || return 0
+
+  if ! blender --version; then
+    printf '[failed] Blender command-line check (blender --version).\n' >&2
+    return 1
+  fi
+  if ! blender --background --factory-startup --python-exit-code 1 \
+      --python-expr 'import bpy; print(bpy.app.version_string)'; then
+    printf '[failed] Blender background Python and bpy check.\n' >&2
+    return 1
+  fi
+  printf '[done] Verified Blender CLI, background Python and bpy.\n'
 }
 
 offer_default_file_manager() {
@@ -808,6 +855,276 @@ offer_plymouth_keypad() {
   fi
 }
 
+starting_window_apps() {
+  # Workspace, label, case-insensitive class matcher, executable and arguments.
+  # Specific web apps must precede their browsers.
+  cat <<'APPS'
+2	ChatGPT	^(org[.]omarchy[.]chatgpt|((chrome|chromium|brave|helium)[-_])?chatgpt[.]com([_-].*)?)$	omarchy-launch-webapp|https://chatgpt.com|--class=org.omarchy.chatgpt
+1	Helium	^(helium(-browser)?|net[.]imput[.]helium)$	helium-browser
+3	T3 Code	^(t3[ -]?code|com[.]t3tools[.]t3code)$	t3code
+4	Kitty	^kitty$	kitty
+9	Brave	^(brave(-browser)?(-stable)?|com[.]brave[.]browser)$	brave
+10	KeePassXC	^(keepassxc|org[.]keepassxc[.]keepassxc)$	keepassxc
+APPS
+}
+
+starting_window_command() {
+  case "${launch[0]}" in
+    omarchy-launch-webapp)
+      local browser
+      browser=$(omarchy-cmd-default-browser 2>/dev/null)
+      case "$browser" in
+        chromium*|google-chrome*|brave*|microsoft-edge*|opera*|vivaldi*|helium*) ;;
+        *)
+          command -v google-chrome-stable >/dev/null ||
+            command -v google-chrome >/dev/null || command -v chromium >/dev/null || return 1
+          ;;
+      esac
+      ;;
+    t3code)
+      if ! command -v t3code >/dev/null; then
+        local appimage="$HOME/.local/share/t3code/T3-Code.AppImage"
+        [[ -x "$appimage" ]] || return 1
+        launch=("$appimage")
+      fi
+      ;;
+    helium-browser|brave|keepassxc)
+      if ! command -v "${launch[0]}" >/dev/null; then
+        local flatpak_id
+        case "${launch[0]}" in
+          helium-browser) flatpak_id=net.imput.helium ;;
+          brave) flatpak_id=com.brave.Browser ;;
+          keepassxc) flatpak_id=org.keepassxc.KeePassXC ;;
+        esac
+        flatpak info "$flatpak_id" >/dev/null 2>&1 || return 1
+        launch=(flatpak run "$flatpak_id")
+      fi
+      ;;
+  esac
+  command -v "${launch[0]}" >/dev/null
+}
+
+starting_window_notice() {
+  printf '%s\n' "$1" >&2
+  notify-send 'Starting windows' "$1" 2>/dev/null || true
+}
+
+starting_window_clients() {
+  hyprctl -j clients | jq -r '
+    if type != "array" then error("expected Hyprland clients") else .[] end
+    | select(.mapped != false and (.address | test("^0x[0-9a-fA-F]+$")))
+    | select(.workspace.name != "special:qconsole")
+    | [.address, .workspace.id, (.class // ""), (.initialClass // "")]
+    | join("|")'
+}
+
+starting_window_destination() {
+  local id
+  # A previous launcher may have opened Codex with Kitty as its terminal.
+  [[ "${1,,}" == org.omarchy.codex || "${2,,}" == org.omarchy.codex ]] && return 0
+  for id in "${app_order[@]}"; do
+    if [[ "${1,,}" =~ ${matchers[$id]} || "${2,,}" =~ ${matchers[$id]} ]]; then
+      printf '%s\n' "$id"
+      return
+    fi
+  done
+}
+
+starting_window_move() {
+  local id=$1 address=$2 result
+  result=$(hyprctl eval "hl.dispatch(hl.dsp.window.move({ workspace = \"$id\", follow = false, window = \"address:$address\" }))") &&
+    [[ "$result" == ok || -z "$result" ]] ||
+    starting_window_notice "Could not move a window to workspace $id."
+}
+
+run_starting_windows() {
+  set -o pipefail
+  local lock_dir="${XDG_RUNTIME_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}}"
+  local lock clients address workspace class initial destination target id label matcher command_line pid
+  local -a app_order=() launch=() other_addresses=() other_workspaces=()
+  local -A matchers=() labels=() commands=() occupied=() present=() starting_pids=()
+  mkdir -p -- "$lock_dir" || return 1
+  exec {lock}>"$lock_dir/omarchy-starting-windows.lock" || return 1
+  flock -n "$lock" || return 0
+
+  while IFS=$'\t' read -r id label matcher command_line; do
+    app_order+=("$id")
+    labels[$id]=$label
+    matchers[$id]=$matcher
+    commands[$id]=$command_line
+  done < <(starting_window_apps)
+
+  if ! clients=$(starting_window_clients); then
+    starting_window_notice 'Could not read Hyprland windows.'
+    return 1
+  fi
+  while IFS='|' read -r address workspace class initial; do
+    [[ -n "$address" ]] || continue
+    destination=$(starting_window_destination "$class" "$initial")
+    if [[ -n "$destination" ]]; then
+      present[$destination]=1
+      [[ "$workspace" == "$destination" ]] || starting_window_move "$destination" "$address"
+    else
+      other_addresses+=("$address")
+      other_workspaces+=("$workspace")
+      occupied[$workspace]=1
+    fi
+  done <<< "$clients"
+
+  if (( ${#other_addresses[@]} )); then
+    workspace=${other_workspaces[0]}
+    if [[ ! "$workspace" =~ ^[1-9][0-9]*$ || -n "${matchers[$workspace]:-}" || ${#occupied[@]} != 1 ]]; then
+      target=1
+      while [[ -n "${matchers[$target]:-}${occupied[$target]:-}" ]]; do
+        ((target += 1))
+      done
+      for address in "${other_addresses[@]}"; do
+        starting_window_move "$target" "$address"
+      done
+    fi
+  fi
+
+  for id in "${app_order[@]}"; do
+    [[ -z "${present[$id]:-}" ]] || continue
+    IFS='|' read -ra launch <<< "${commands[$id]}"
+    starting_window_command || continue
+    "${launch[@]}" {lock}>&- </dev/null >/dev/null 2>&1 &
+    starting_pids[$id]=$!
+  done
+
+  # Hold the lock while waiting for new windows so repeated presses cannot
+  # launch a second instance during normal startup.
+  local deadline=$((SECONDS + 20))
+  while (( ${#starting_pids[@]} && SECONDS < deadline )); do
+    if clients=$(starting_window_clients); then
+      while IFS='|' read -r address workspace class initial; do
+        [[ -n "$address" ]] || continue
+        destination=$(starting_window_destination "$class" "$initial")
+        [[ -n "$destination" && -n "${starting_pids[$destination]+x}" ]] || continue
+        [[ "$workspace" == "$destination" ]] || starting_window_move "$destination" "$address"
+        present[$destination]=1
+      done <<< "$clients"
+    fi
+    for id in "${!starting_pids[@]}"; do
+      pid=${starting_pids[$id]}
+      if [[ -n "$pid" ]] && ! kill -0 "$pid" 2>/dev/null; then
+        if ! wait "$pid"; then
+          starting_window_notice "Could not launch ${labels[$id]}."
+          unset 'starting_pids[$id]'
+          continue
+        fi
+        starting_pids[$id]=
+      fi
+      if [[ -n "${present[$id]:-}" ]]; then
+        unset 'starting_pids[$id]'
+      fi
+    done
+    (( ${#starting_pids[@]} == 0 )) || sleep 0.25
+  done
+  for id in "${!starting_pids[@]}"; do
+    starting_window_notice "No window appeared for ${labels[$id]}."
+  done
+}
+
+offer_starting_windows() {
+  local listing
+  listing=$(starting_window_apps | sort -t $'\t' -k1,1n |
+    awk -F '\t' '{printf "%s%s %s", (NR == 1 ? "" : " · "), $1, $2}')
+  if (( dry_run )); then
+    printf '[plan] Offer to replace SUPER+W with starting windows (default No).\n%s\n' "$listing"
+    return 0
+  fi
+  local prompt
+  printf -v prompt 'Replace SUPER+W with starting windows?\n%s\n' "$listing"
+  ask_yes "$prompt" || return 0
+
+  local bindings="${XDG_CONFIG_HOME:-$HOME/.config}/hypr/bindings.lua"
+  local launcher="$HOME/.local/bin/omarchy-starting-windows"
+  {
+    printf '#!/usr/bin/env bash\n'
+    declare -f starting_window_apps starting_window_command starting_window_notice \
+      starting_window_clients starting_window_destination starting_window_move run_starting_windows
+    printf '\nrun_starting_windows "$@"\n'
+  } | install_starting_windows "$bindings" "$launcher"
+}
+
+install_starting_windows() {
+  # shellcheck disable=SC2016
+  python3 -c '
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+binding, launcher = (Path(arg).resolve() for arg in sys.argv[1:])
+script = sys.stdin.buffer.read()
+start = b"-- BEGIN managed starting windows"
+end = b"-- END managed starting windows"
+block = start + b"\n" + (
+    b"o.rebind(\"SUPER + W\", \"Starting windows\", "
+    b"[=[\"$HOME/.local/bin/omarchy-starting-windows\"]=])\n"
+) + end + b"\n"
+
+def replace(path, data, mode):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as handle:
+        temp = Path(handle.name)
+        try:
+            handle.write(data)
+            handle.close()
+            temp.chmod(mode)
+            temp.replace(path)
+        finally:
+            temp.unlink(missing_ok=True)
+
+def validate():
+    if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        subprocess.run(["hyprctl", "reload", "config-only"], check=True)
+        errors = subprocess.check_output(["hyprctl", "configerrors"], text=True).strip()
+        if errors:
+            raise ValueError(errors)
+    else:
+        subprocess.run(["Hyprland", "--verify-config"], check=True)
+
+changed = []
+try:
+    original = binding.read_bytes() if binding.exists() else b""
+    if original.count(start) != original.count(end) or original.count(start) > 1:
+        raise ValueError("invalid managed starting windows block")
+    if start in original:
+        pattern = re.escape(start) + rb"\n.*?" + re.escape(end) + rb"(?:\n|$)"
+        updated, count = re.subn(pattern, lambda _: block, original, flags=re.S)
+        if count != 1:
+            raise ValueError("invalid managed starting windows block")
+    else:
+        updated = original + (b"\n" if original else b"") + block
+
+    subprocess.run(["bash", "-n"], input=script, check=True)
+    for path, data, mode in ((launcher, script, 0o755), (binding, updated, 0o644)):
+        old = (path.read_bytes(), path.stat().st_mode & 0o777) if path.exists() else None
+        new_mode = old[1] if path == binding and old else mode
+        if old != (data, new_mode):
+            replace(path, data, new_mode)
+            changed.append((path, old))
+    if any(path == binding for path, _ in changed):
+        validate()
+except (OSError, ValueError, subprocess.SubprocessError) as error:
+    print(f"[failed] Could not configure starting windows: {error}", file=sys.stderr)
+    for path, old in reversed(changed):
+        if old is None:
+            path.unlink()
+        else:
+            replace(path, *old)
+    if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") and any(path == binding for path, _ in changed):
+        subprocess.run(["hyprctl", "reload", "config-only"], check=False)
+    sys.exit(1)
+print("[done] Super+W launches starting windows.")
+' "$@"
+}
+
+
 main() {
   local dry_run=0 failed=0
   while (( $# )); do
@@ -844,9 +1161,16 @@ main() {
   ensure_desktop_package Geany geany || failed=1
   ensure_desktop_package qBittorrent qbittorrent 'Install qBittorrent?' || failed=1
   ensure_desktop_package 'Signal Desktop' signal-desktop 'Install Signal Desktop?' || failed=1
+  offer_blender || failed=1
   ensure_desktop_package smartmontools smartmontools '' smartctl || failed=1
   ensure_desktop_package 'Midnight Commander' mc || failed=1
+  if ensure_desktop_package Gwenview gwenview 'Install Gwenview image viewer?'; then
+    offer_gwenview_default || failed=1
+  else
+    failed=1
+  fi
   configure_keyboard_options || failed=1
+  offer_starting_windows || failed=1
   configure_idle_timers || failed=1
   if [[ -f "$HOME/.local/state/omarchy/indicators/stay-awake" ]]; then
     printf '[action] Stay Awake is active. Run omarchy toggle idle allow-idle to use the idle lock.\n'

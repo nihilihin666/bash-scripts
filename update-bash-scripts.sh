@@ -108,9 +108,10 @@ require_clean_checkout() {
 
 update_checkout() {
     local root branch default_branch before after
-    root="$(git_update -C "$UPDATE_ROOT" rev-parse --show-toplevel)" \
+    # Preserve newlines belonging to the directory name, stripping only Git's delimiter.
+    root="$(git_update -C "$UPDATE_ROOT" rev-parse --show-toplevel && printf .)" \
         || die 'The .git metadata is invalid. The folder was left unchanged.'
-    [[ "$(readlink -f -- "$root")" == "$UPDATE_ROOT" ]] \
+    [[ "${root%$'\n.'}" == "$UPDATE_ROOT" ]] \
         || die 'This script is not at the root of its Git checkout.'
     branch="$(git_update -C "$UPDATE_ROOT" symbolic-ref --quiet --short HEAD)" \
         || die 'This checkout is in detached HEAD state. Download a separate fresh copy instead.'
@@ -143,12 +144,13 @@ update_checkout() {
 
 update_plain_folder() {
     local parent backup_root
-    parent="$(dirname -- "$UPDATE_ROOT")"
-    backup_root="$(readlink -m -- "$HOME/bash-scripts-output/repository-backups")"
+    parent="${UPDATE_ROOT%/*}/"
+    IFS= read -r -d '' backup_root < <(readlink -mz -- "$HOME/bash-scripts-output/repository-backups") ||
+        die 'Could not resolve the backup directory.'
     case "$backup_root/" in
         "$UPDATE_ROOT/"*) die 'The backup destination is inside this folder. Move bash-scripts into its own directory before updating.' ;;
     esac
-    UPDATE_STAGE="$(mktemp -d "$parent/.bash-scripts-update.XXXXXX")" \
+    UPDATE_STAGE="$(mktemp -d "${parent}.bash-scripts-update.XXXXXX")" \
         || die 'Could not create a staging directory next to bash-scripts.'
     printf 'Downloading a fresh checkout...\n'
     git_update clone --origin origin -- "$UPDATE_URL" "$UPDATE_STAGE/repository" \
@@ -189,11 +191,12 @@ main() {
     # to a different repository or index.
     unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY \
         GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_NAMESPACE
-    source_path="$(readlink -f -- "${BASH_SOURCE[0]}")" || die 'Could not locate this script.'
-    UPDATE_ROOT="$(dirname -- "$source_path")"
+    IFS= read -r -d '' source_path < <(readlink -fz -- "${BASH_SOURCE[0]}") || die 'Could not locate this script.'
+    UPDATE_ROOT="${source_path%/*}"
+    UPDATE_ROOT="${UPDATE_ROOT:-/}"
     [[ "$UPDATE_ROOT" != / ]] || die 'Place bash-scripts in its own directory before updating.'
-    parent="$(dirname -- "$UPDATE_ROOT")"
-    name="$(basename -- "$UPDATE_ROOT")"
+    parent="${UPDATE_ROOT%/*}"
+    name="${UPDATE_ROOT##*/}"
     UPDATE_LOCK="$parent/.$name.update-lock"
     if ! mkdir -- "$UPDATE_LOCK" 2>/dev/null; then
         die "Another update may be running, or the parent directory is not writable. Lock: $UPDATE_LOCK. If an earlier updater was killed, remove this empty lock directory only after confirming no updater is running."

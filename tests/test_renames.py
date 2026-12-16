@@ -183,3 +183,65 @@ main "$1"
         before = self.snapshot(self.input)
         self.bash('files-to-dash-case.sh', 'main --lower --camel "$1"', self.input, expected=1)
         self.assertEqual(self.snapshot(self.input), before)
+
+    def test_reverse_refuses_two_dangling_links_to_one_destination(self):
+        for name in ('one', 'two'):
+            (self.input / name).symlink_to('shared')
+            (self.input / (name + '.random')).write_text(name)
+        undo = self.write_map([('one', 'one.random'), ('two', 'two.random')])
+        self.bash('randomise-filenames.sh', 'main --reverse "$1"', undo, expected=1)
+        self.assertFalse((self.input / 'shared').exists())
+        for name in ('one', 'two'):
+            self.assertTrue((self.input / name).is_symlink())
+            self.assertEqual((self.input / (name + '.random')).read_text(), name)
+
+    def test_failed_swap_preserves_content_at_every_move(self):
+        for name in ('one', 'two'):
+            (self.input / name).write_text(name)
+        before = self.snapshot(self.input)
+        undo = self.write_map([('two', 'one'), ('one', 'two')])
+        for failure in range(1, 5):
+            with self.subTest(failure=failure):
+                self.bash('randomise-filenames.sh', '''
+count=0
+failure=$2
+mv() {
+    (( ++count != failure )) || return 7
+    command mv "$@"
+}
+main --reverse "$1"
+''', undo, failure, expected=7)
+                self.assertEqual(self.snapshot(self.input), before)
+                self.assertFalse(list(self.input.glob('.randomise-filenames*')))
+
+    def test_map_encoding_failure_aborts_before_any_rename(self):
+        self.populate()
+        before = self.snapshot(self.input)
+        self.bash('randomise-filenames.sh', '''
+encode_path() {
+    if [[ $1 == /* ]]; then printf '%s' "$1" | base64 -w0; else return 7; fi
+}
+main "$1"
+''', self.input, expected=1)
+        self.assertEqual(self.snapshot(self.input), before)
+        self.assertFalse(list(self.input.glob('.randomise-filenames*')))
+        self.assertFalse(list((self.home / 'bash-scripts-output').glob('*.map')))
+
+    def test_newline_directory_and_file_round_trip_and_dash_collisions(self):
+        sibling = self.input
+        (sibling / 'untouched').write_text('keep')
+        folder = self.work / (sibling.name + '\n')
+        folder.mkdir()
+        (folder / 'File Name.txt\n').write_text('data')
+        before = self.snapshot(folder)
+        self.bash('randomise-filenames.sh', 'main "$1"', folder)
+        undo = next((self.home / 'bash-scripts-output').glob('*.map'))
+        self.bash('randomise-filenames.sh', 'main --reverse "$1"', undo)
+        self.assertEqual(self.snapshot(folder), before)
+        (folder / 'File-Name.txt').symlink_to('missing')
+        (folder / 'Another File.txt').write_text('more')
+        self.bash('files-to-dash-case.sh', 'main "$1"', folder)
+        self.assertTrue((folder / 'File-Name.txt').is_symlink())
+        self.assertEqual((folder / 'File Name.txt\n').read_text(), 'data')
+        self.assertEqual((folder / 'Another-File.txt').read_text(), 'more')
+        self.assertEqual(self.snapshot(sibling), {'untouched': b'keep'})

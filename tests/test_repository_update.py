@@ -338,3 +338,14 @@ mv() {
                                        'GIT_INDEX_FILE': str(self.seed / '.git/index')})
         self.assertEqual((directory / 'README.md').read_text(), 'newest version\n')
         self.assertEqual(self.git('-C', str(self.seed), 'rev-parse', 'HEAD'), seed_head)
+
+    def test_trailing_newline_in_folder_never_redirects_replacement(self):
+        for folder in (self.plain_folder(), self.checkout()):
+            with self.subTest(folder=folder):
+                actual = folder.rename(folder.with_name(folder.name + '\n'))
+                folder.mkdir()
+                (folder / 'keep').write_text('unrelated')
+                self.publish()
+                self.run_update(actual)
+                self.assertEqual(self.snapshot(folder), {'keep': b'unrelated'})
+                self.assertEqual((actual / 'README.md').read_text(), 'newest version\n')

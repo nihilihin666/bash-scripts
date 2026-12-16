@@ -183,3 +183,9 @@ class Fixture(unittest.TestCase):
                       and any(isinstance(target, ast.Name) and target.id == 'WORKER'
                               for target in node.targets))
         ast.parse(worker)
+
+    def test_empty_module_does_not_count_as_a_passing_suite(self):
+        self.fixture('tests/test_empty.py', 'import unittest\n')
+        result = self.run_runner(expected=1)
+        self.assertIn('No tests ran', result.stderr)
+        self.assertIn('FAIL: Unit tests: tests', result.stdout)

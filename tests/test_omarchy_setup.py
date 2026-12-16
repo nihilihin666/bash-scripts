@@ -38,6 +38,14 @@ case "$*" in
 esac
 [[ "$package" != "${FAIL_PACKAGE:-}" ]] || exit 1
 printf '%s\n' "$package" >> "$INSTALLED"
+if [[ "$package" == blender ]]; then
+  cat > "${0%/*}/blender" <<'STUB'
+#!/usr/bin/env bash
+echo "$*" >> "$HOME/../blender-log"
+[[ "$1" != "${FAIL_BLENDER:-}" ]]
+STUB
+  chmod +x "${0%/*}/blender"
+fi
 if [[ "$package" == jujutsu ]]; then
   cat > "${0%/*}/jj" <<'STUB'
 #!/usr/bin/env bash
@@ -50,6 +58,10 @@ esac
 STUB
   chmod +x "${0%/*}/jj"
 fi
+if [[ "$package" == visual-studio-code-bin ]]; then
+  printf '#!/usr/bin/env bash\n[[ "$*" == --version ]]\n' > "${0%/*}/code"
+  chmod +x "${0%/*}/code"
+fi
 ''')
 
     def setup_script(self, script, *args, **kwargs):
@@ -58,17 +70,22 @@ require_omarchy() { :; }
 command() {
   case "$*" in
     '-v openrgb'|'-v dolphin'|'-v doublecmd'|'-v gimp'|'-v krita'|'-v kdenlive'|'-v geany'|'-v qbittorrent'|'-v signal-desktop') return 1 ;;
-    '-v smartctl'|'-v mc') return 1 ;;
+    '-v smartctl'|'-v mc'|'-v gwenview') return 1 ;;
     '-v jj') [[ -x "${PATH%%:*}/jj" ]]; return ;;
+    '-v blender') [[ -x "${PATH%%:*}/blender" ]]; return ;;
+    '-v code') [[ -x "${PATH%%:*}/code" ]]; return ;;
   esac
   builtin command "$@"
 }
 offer_plymouth_keypad() { :; }
 keep_browser_theme_policies_off() { :; }
 offer_default_file_manager() { :; }
+offer_gwenview_default() { :; }
 configure_micro_editor() { :; }
 configure_micro_markdown() { :; }
 configure_keyboard_options() { :; }
+offer_starting_windows() { :; }
+offer_sudoless_docker() { :; }
 main "$@"
 ''', *args, **kwargs)
 
@@ -158,6 +175,49 @@ esac
         self.bash(UPDATE, code, stdin='yes\n', expected=8)
         self.assertEqual(self.install_log.read_text(), 'update -y\n' * 5 + 'update firmware\n')
 
+    def test_blender_offer_and_verification(self):
+        code = '''
+dry_run=$1
+command() {
+  if [[ "$*" == '-v blender' ]]; then
+    [[ -x "${PATH%%:*}/blender" ]]
+  else
+    builtin command "$@"
+  fi
+}
+offer_blender
+'''
+        log = self.work / 'blender-log'
+        plan = self.bash(BASE, code, 1, stdin='yes\n')
+        self.assertIn('Ask whether to install Blender', plan.stdout)
+        self.assertEqual(plan.stderr, '')
+        declined = self.bash(BASE, code, 0, stdin='\n')
+        self.assertIn('Install Blender? [y/N]', declined.stderr)
+        self.assertIn('Blender was declined', declined.stdout)
+        self.assertFalse(self.install_log.exists())
+        self.assertFalse(log.exists())
+
+        self.env['FAIL_PACKAGE'] = 'blender'
+        failed = self.bash(BASE, code, 0, stdin='y\n', expected=1)
+        self.assertIn('[failed] Blender installation', failed.stderr)
+        self.assertFalse(log.exists())
+        del self.env['FAIL_PACKAGE']
+        self.install_log.unlink()
+
+        self.bash(BASE, code, 0, stdin='yes\n')
+        self.bash(BASE, code, 1)
+        self.assertEqual(log.read_text().splitlines(), [
+            '--version',
+            '--background --factory-startup --python-exit-code 1 '
+            '--python-expr import bpy; print(bpy.app.version_string)',
+        ])
+        for flag, message in (('--version', 'command-line'), ('--background', 'background Python and bpy')):
+            self.env['FAIL_BLENDER'] = flag
+            result = self.bash(BASE, code, 0, expected=1)
+            self.assertIn('[failed] Blender ' + message, result.stderr)
+            self.assertNotIn('Install Blender?', result.stderr)
+        self.assertEqual(self.install_log.read_text(), 'pkg add blender\n')
+
     def test_required_and_optional_desktop_app_installs(self):
         self.packages(APPLICATIONS + ' restic openrgb dolphin doublecmd-qt6', additional_apps=False)
         result = self.setup_script(BASE, '--dry-run', stdin='\nyes\n')
@@ -167,6 +227,7 @@ esac
         self.assertIn('[plan] Install Geany.', result.stdout)
         self.assertIn('Ask whether to install qBittorrent', result.stdout)
         self.assertIn('Ask whether to install Signal Desktop', result.stdout)
+        self.assertIn('Ask whether to install Blender', result.stdout)
         self.assertIn('[plan] Install smartmontools.', result.stdout)
         self.assertIn('[plan] Install Midnight Commander.', result.stdout)
         self.assertFalse(self.install_log.exists())
@@ -428,7 +489,7 @@ esac
         self.assertIn('Installed OpenRGB', result.stdout)
         self.assertEqual(self.install_log.read_text(), 'pkg add openrgb\n')
 
-        result = self.setup_script(BASE, stdin='\nyes\n')
+        result = self.setup_script(BASE, stdin='\n')
         self.assertIn('OpenRGB is already installed', result.stdout)
         self.assertNotIn('Install OpenRGB', result.stderr)
         self.assertEqual(self.install_log.read_text(), 'pkg add openrgb\n')
@@ -514,23 +575,78 @@ esac
         self.assertFalse(other_config.exists())
         self.assertFalse(self.install_log.exists())
 
+    def test_gwenview_default_requires_consent_and_skips_when_set(self):
+        self.packages('gwenview')
+        self.command('xdg-mime', '''
+case "$1" in
+  query) [[ ! -f "$HOME/gwenview-default" ]] || echo org.kde.gwenview.desktop ;;
+  default)
+    [[ "$*" == "default org.kde.gwenview.desktop image/jpeg image/png image/webp image/gif" ]] || exit 99
+    touch "$HOME/gwenview-default"
+    ;;
+  *) exit 99 ;;
+esac
+''')
+        code = 'dry_run=$1; offer_gwenview_default'
+        marker = self.home / 'gwenview-default'
+        self.bash(BASE, code, 1, stdin='y\n')
+        self.bash(BASE, code, 0, stdin='n\n')
+        self.assertFalse(marker.exists())
+        self.bash(BASE, code, 0, stdin='y\n')
+        self.assertTrue(marker.exists())
+        result = self.bash(BASE, code, 0)
+        self.assertEqual(result.stderr, '')
+
     def test_dev_installs_jj_and_reports_identity_without_writing_it(self):
         self.command('shellcheck', '[[ "$*" == --version ]]')
         self.command('docker', '[[ "$*" == "compose version" ]]')
         self.setup_script(DEV, '--dry-run')
         self.assertFalse(self.install_log.exists())
         result = self.setup_script(DEV)
-        self.assertEqual(self.install_log.read_text(), 'pkg add jujutsu\n')
+        self.assertEqual(self.install_log.read_text(), 'pkg add jujutsu\npkg add visual-studio-code-bin\n')
+        self.assertIn('[ready] code', result.stdout)
         self.assertIn('[ready] jj', result.stdout)
         self.assertIn('[configured] Jujutsu user.name', result.stdout)
         self.assertIn('Set Jujutsu user.email', result.stdout)
         self.assertIn('[available] Docker Compose', result.stdout)
         self.assertFalse(Path(self.env['XDG_CONFIG_HOME']).exists())
         self.setup_script(DEV)
-        self.assertEqual(self.install_log.read_text(), 'pkg add jujutsu\n')
+        self.assertEqual(self.install_log.read_text(), 'pkg add jujutsu\npkg add visual-studio-code-bin\n')
+
+    def test_dev_docker_delegates_confirmation_and_defers_reboot(self):
+        self.command('docker', 'exit 99')
+        self.command('id', '''
+case "$*" in
+  '-un') echo developer ;;
+  '-nG developer') echo "wheel ${ACCOUNT_GROUP:-}" ;;
+  '-nG') echo "wheel ${SESSION_GROUP:-}" ;;
+  *) exit 99 ;;
+esac
+''')
+        self.command('omarchy', '''
+[[ "$*" == "setup security sudoless docker" &&
+   "$USER" == developer && "$OMARCHY_DEFER_REBOOT" == 1 ]] || exit 99
+echo "$*" >> "$INSTALL_LOG"
+exit "${OMARCHY_STATUS:-0}"
+''')
+        self.env['USER'] = 'wrong-user'
+        code = 'dry_run=$1; offer_sudoless_docker'
+        result = self.bash(DEV, code, 1)
+        self.assertIn('[plan]', result.stdout)
+        self.assertFalse(self.install_log.exists())
+        self.bash(DEV, code, 0)
+        self.assertEqual(self.install_log.read_text(), 'setup security sudoless docker\n')
+        self.env['ACCOUNT_GROUP'] = 'docker'
+        self.assertIn('Reboot', self.bash(DEV, code, 0).stdout)
+        self.env['SESSION_GROUP'] = 'docker'
+        self.assertEqual(self.bash(DEV, code, 0).stdout, '')
+        self.assertEqual(self.install_log.read_text(), 'setup security sudoless docker\n')
+        del self.env['ACCOUNT_GROUP']
+        self.env['OMARCHY_STATUS'] = '7'
+        self.bash(DEV, code, 0, expected=7)
 
     def test_dev_dry_run_does_not_execute_tools(self):
-        for name in ('jj', 'shellcheck', 'docker', 'codex', 'gh'):
+        for name in ('jj', 'shellcheck', 'docker', 'codex', 'gh', 'code'):
             self.command(name, 'echo unexpected >> "$INSTALL_LOG"\nexit 99')
         self.setup_script(DEV, '--dry-run')
         self.assertFalse(self.install_log.exists())

@@ -38,7 +38,7 @@ prefix_is_writable "$1/not created/yet"
 # npm itself remains mocked; the dedicated root test checks the real guard.
 require_normal_user() { :; }
 mode="$1"
-codex() { echo 'codex-cli fixture'; }
+codex() { echo "codex-cli ${ACTIVE_VERSION:-2.0}"; }
 npm() {
     case "$1 $2" in
         '--version ') echo fixture ;;
@@ -81,3 +81,13 @@ main
         result = self.bash('codex-update.sh', self.updater(), 'verification-fails', expected=1)
         self.assertIn('expected 2.0', result.stderr)
         self.assertNotIn('update completed', result.stdout)
+
+    def test_stale_active_cli_never_reports_success(self):
+        self.env['ACTIVE_VERSION'] = '1.0'
+        for mode in ('current', 'success'):
+            with self.subTest(mode=mode):
+                result = self.bash('codex-update.sh', self.updater(), mode, expected=1)
+                self.assertIn('expected 2.0', result.stderr)
+                self.assertIn('PATH', result.stderr)
+                self.assertNotIn('already up to date', result.stdout)
+                self.assertNotIn('update completed', result.stdout)

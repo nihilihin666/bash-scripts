@@ -69,7 +69,7 @@ Omarchy-specific scripts:
 | --- | --- | --- |
 | [os/omarchy/omarchy-update-all.sh](os/omarchy/omarchy-update-all.sh) | Run Omarchy's system update, then offer firmware updates. | Normal user. Omarchy handles sudo. Supports `--dry-run`. |
 | [os/omarchy/setup/omarchy-setup-01-base.sh](os/omarchy/setup/omarchy-setup-01-base.sh) | Add missing KeePassXC and browsers, offer Restic, set the screensaver to 30 minutes idle and lock to 40 minutes idle, and offer a Plymouth disk-unlock keypad fix. | Normal user with Python 3. Package operations and the optional Limine boot-image rebuild may require sudo. Supports `--dry-run`. |
-| [os/omarchy/setup/omarchy-setup-02-dev.sh](os/omarchy/setup/omarchy-setup-02-dev.sh) | Add missing Jujutsu and ShellCheck, check Jujutsu identity, and report existing Omarchy development tools. | Normal user. Omarchy handles package installation privileges. Supports `--dry-run`. |
+| [os/omarchy/setup/omarchy-setup-02-dev.sh](os/omarchy/setup/omarchy-setup-02-dev.sh) | Add missing Jujutsu, ShellCheck, and VS Code, check Jujutsu identity, and report existing Omarchy development tools. | Normal user. Omarchy handles package installation privileges. Supports `--dry-run`. |
 
 ## Common examples
 
@@ -109,10 +109,11 @@ through terminal sudo. With `--apply` or `--apply-all`, the rule query and
 any selected Fedora package-cache cleanup share one sudo invocation. Dry runs
 preview the request without invoking sudo.
 
-Inspect images or preview resizing without installing missing tools:
+Image inspection and dry runs never install missing tools. Both report missing
+dependencies and exit with an error when those tools are unavailable.
 
 ```bash
-./bash-scripts/image.sh --inspect --no-install "$HOME/Pictures"
+./bash-scripts/image.sh --inspect "$HOME/Pictures"
 ./bash-scripts/image.sh --dry-run --max-width 1920 "$HOME/Pictures"
 ```
 
@@ -196,6 +197,11 @@ Default persistent results go under `$HOME/bash-scripts-output`, not relative to
 the script or working directory. Exceptions include explicitly selected outputs,
 in-place operations, application installation/state, and system configuration.
 
+Image processing, both batch renamers, and combined text listings stop before
+processing files if directory traversal fails. Check permissions and rerun after
+resolving the reported error. Combined listings refuse output symlinks and
+require a new filename or an existing regular file whose ownership can be preserved.
+
 - Image runs use `image/<timestamp>/result` and `image/<timestamp>/backup`.
   Unchanged images are not copied. `--overwrite` changes sources after validating
   output and backs them up unless `--no-backup` is supplied. Existing destination
@@ -203,12 +209,20 @@ in-place operations, application installation/state, and system configuration.
 - Random filename undo maps are `randomise-filenames-*.map` files. Keep the map
   reported by the script. Restore using
   `./bash-scripts/randomise-filenames.sh --reverse /absolute/path/to/map-file`.
+  Restore refuses redirected directories and symlinked paths. If rollback is
+  incomplete, keep the map and any hidden staging directories for recovery.
   `--no-manifest` removes the persistent recovery map after a successful rename.
 - Dash-case renaming attempts rollback on failure but has no undo command for a
-  successful run. Keep a separate backup when original names matter.
+  successful run. Existing names, including dangling symlinks, are skipped.
+  Keep a separate backup when original names matter.
 - Downloads go below `youtube-downloaded/`; the optional diagnostic report is
-  `system-info.txt`. Review diagnostics and combined text listings before sharing:
-  they can contain private paths, identifiers, configuration, or file contents.
+  `system-info.txt`. A failed report write exits nonzero and preserves the
+  previous report. Review diagnostics and combined text listings before sharing.
+  They can contain private paths, identifiers, configuration, or file contents.
+
+For npm updates, `codex-update.sh` checks the active CLI version against the
+requested package version. If they differ, check `type -a codex` and put the
+reported npm bin directory first on PATH before retrying.
 
 Output directories from earlier versions are not moved automatically. Preserve
 needed reports, backups, and undo maps separately.
@@ -225,6 +239,12 @@ Review the package lists and personal desktop preferences first. Start with
    normal user.
 3. Run `sudo bash ./bash-scripts/os/fedora/setup/fedora-setup-03-dev.sh` if you
    want the development environment.
+
+Base setup edits `~/.bashrc` as the invoking user. It refuses symbolic links,
+non-regular files and files owned by another account. Developer setup clears
+inherited root XDG and session bus settings for user commands. It checks for
+Docker CE and the other required packages before offering to remove conflicts.
+If the check fails, the existing packages stay installed.
 
 Some settings require a new login or reboot. Read each script's summary.
 
@@ -261,7 +281,22 @@ development tools. Examples below are from the repository root.
 
 The base script installs GIMP, Krita, Geany, smartmontools, and Midnight
 Commander (`mc`) if missing. It offers Kdenlive for video editing, qBittorrent,
-and Signal Desktop, all defaulting to No.
+Signal Desktop, and Blender, all defaulting to No. Blender comes from the Arch
+repositories. Setup checks `blender --version` and runs background Python with
+factory settings to verify `bpy`, including when Blender is already installed.
+It also offers Gwenview, with a
+separate prompt to make it the default for JPEG, PNG, WebP, and GIF. You can
+change those defaults again through your file manager's Open With menu.
+
+The base script offers an optional **Super+W** starting-windows launcher.
+It opens or moves Kitty to workspace 4 and leaves the **Super+Backtick**
+console available for Codex. It reuses open app windows and collects other
+windows on the first free unassigned workspace. **Super+Q** remains the
+close-window shortcut. Edit
+`starting_window_apps` in the base script to change the layout, then rerun
+setup and answer Yes to update the installed launcher. Answering No skips
+installation or updates. To remove the shortcut override, remove the managed
+starting windows block from `~/.config/hypr/bindings.lua`.
 
 The base script disables Caps Lock in Hyprland, including Shift + Caps Lock
 Compose, and keeps Left Alt + Right Alt available for switching layouts.
@@ -347,6 +382,11 @@ The dev script checks for Jujutsu identity outside the current repository.
 If needed, set it with `jj config set --user user.name "Your Name"` and
 `jj config set --user user.email "you@example.com"`. Omarchy continues to
 manage Docker, Compose, and mise-provided tools such as Codex and GitHub CLI.
+When Docker is installed, the dev script offers to enable access without sudo
+through Omarchy's confirmation prompt. Accepting adds your user to the
+`docker` group, which grants root-equivalent access. Reboot after setup and
+run `docker info` to verify access. To revoke access, use
+`omarchy remove security sudoless docker` and reboot.
 
 ## T3 Code launcher
 
@@ -363,13 +403,18 @@ register its own generated entry during startup. An explicitly selected unrelate
 handler is preserved. Application state and extracted releases remain outside
 the repository.
 
-The Chromium sandbox fallback requires explicit `--allow-no-sandbox`.
-`--recover` stops matching T3 Code processes; use it only when recovery is needed.
+If an updated release fails to start, the launcher restores the previous
+AppImage and extracted release when available. The next ordinary launch uses
+that restored version. The Chromium sandbox fallback requires explicit
+`--allow-no-sandbox`. Use `--recover` only when needed. It stops your T3 Code
+processes identified by their executable paths.
 
 ## Destructive disk operations
 
 `os/dd.sh` overwrites the selected whole USB disk. Check its displayed identity
-and plan before confirming; `--dry-run` previews its choices.
+and plan before confirming. `--dry-run` previews its choices. The script stops
+when it cannot verify swap, mounts, or the backing disks for the root filesystem
+and ISO. Resolve the reported discovery error before trying again.
 
 `other/danger/erase-all-data.sh` can permanently destroy drive data. Automatic
 overwrite is restricted to eligible native ATA/SATA HDDs with resolved identity,
@@ -422,8 +467,8 @@ special setup in marked subtrees. The runner does not follow symlinks or travers
 Git metadata, Python caches, or virtual environments containing `pyvenv.cfg`.
 
 The runner continues after ordinary failures, prints a summary, and exits with
-status 1 if any check fails or no test suites are found. Usage, missing-tool, and
-discovery errors return 2. Expected test skips do not cause failure. Results go
+status 1 if a check fails, no suites are found, or a discovered test directory
+runs zero tests. Usage, missing-tool, and discovery errors return 2. Expected test skips do not cause failure. Results go
 to the terminal; no persistent report is written.
 
 For individual checks, run these commands from the repository root. Bash and

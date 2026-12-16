@@ -109,7 +109,7 @@ Notes:
   * Supported inputs are static JPEG, PNG, and WebP images.
   * Missing packages are installed automatically on Ubuntu, Fedora, and Omarchy.
   * Required commands: ImageMagick (magick or convert/identify) and exiv2.
-  * --dry-run never installs packages; --no-install disables installation.
+  * --dry-run, --inspect and --no-install never install packages.
   * Existing destination files are never overwritten.
   * --overwrite means replace the source; it never permits clobbering another file.
   * Unchanged files are not copied to the result directory.
@@ -143,7 +143,7 @@ is_positive_integer() {
 }
 
 is_percent() {
-    [[ "$1" =~ ^([0-9]|[1-9][0-9]|100)(\.[0-9]+)?$ ]]
+    [[ "$1" =~ ^(([0-9]|[1-9][0-9])(\.[0-9]+)?|100(\.0+)?)$ ]]
 }
 
 require_value() {
@@ -515,6 +515,11 @@ ensure_dependencies() {
 
     if (( ${#initial_missing[@]} == 0 )); then
         return
+    fi
+
+    if (( INSPECT == 1 )); then
+        err "Missing dependencies: ${initial_missing[*]}. Inspection never installs packages."
+        exit 1
     fi
 
     if ! detect_distribution; then
@@ -1403,15 +1408,18 @@ process_input() {
     elif [[ -f "$INPUT_PATH" ]]; then
         process_file "$INPUT_PATH"
     elif [[ -d "$INPUT_PATH" ]]; then
-        if (( RECURSIVE == 1 )); then
-            while IFS= read -r -d '' file; do
-                process_file "$file"
-            done < <(find "$INPUT_PATH" -type f -print0)
-        else
-            while IFS= read -r -d '' file; do
-                process_file "$file"
-            done < <(find "$INPUT_PATH" -maxdepth 1 -type f -print0)
+        local root="$INPUT_PATH"
+        local -a depth=() files
+        [[ "$root" != -* ]] || root="./$root"
+        (( RECURSIVE )) || depth=(-maxdepth 1)
+        mapfile -d '' -t files < <(find "$root" "${depth[@]}" -type f -print0)
+        if ! wait "$!"; then
+            err "Could not enumerate all files in $INPUT_PATH"
+            exit 1
         fi
+        for file in "${files[@]}"; do
+            process_file "$file"
+        done
     else
         err "Input is neither a regular file nor a directory: $INPUT_PATH"
         exit 1

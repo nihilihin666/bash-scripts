@@ -63,10 +63,14 @@ LAUNCHER_TMP=""
 EXTRACT_TMP=""
 PREPARED_RELEASE=""
 PREVIOUS_RELEASE=""
+PREVIOUS_IMAGE=""
 UPDATED_THIS_RUN=false
 LAUNCH_LOCKED=false
 
 cleanup_install_tmp() {
+    if [[ -n "$PREVIOUS_IMAGE" ]]; then
+        rm -f -- "$PREVIOUS_IMAGE"
+    fi
     if [[ -n "$LAUNCHER_TMP" ]]; then
         rm -f -- "$LAUNCHER_TMP"
     fi
@@ -91,7 +95,7 @@ Wrapper options:
   --bg                Run T3 Code in the background.
   --update            Force download of the latest AppImage before launch.
   --allow-no-sandbox  Permit the reduced-security Chromium fallback.
-  --recover           Stop stale T3 Code processes before launch.
+  --recover           Stop your T3 Code processes identified by executable path.
   -h, --help          Show this help.
   --                  Forward all following arguments to T3 Code unchanged.
 
@@ -103,6 +107,8 @@ Examples:
   ./bash-scripts/t3code.sh --allow-no-sandbox
   ./bash-scripts/t3code.sh -- --verbose
 
+A failed update launch restores the previous AppImage and extracted release
+when available. An unrelated URL handler is preserved across startup.
 T3 Code is run from a persistent extracted release. This avoids AppImage FUSE
 mount failures. An explicitly permitted --no-sandbox retry is used only when
 the log indicates a Chromium sandbox failure.
@@ -261,6 +267,19 @@ restore_previous_release() {
     [ -n "$PREVIOUS_RELEASE" ] || return 0
     [ -x "${PREVIOUS_RELEASE}/AppRun" ] || return 0
 
+    # Another launch may have installed a newer release while we waited.
+    if [[ -n "$PREPARED_RELEASE" && "$(readlink -f -- "$CURRENT_LINK")" != "$PREPARED_RELEASE" ]]; then
+        echo "Skipping rollback because the active release changed." >&2
+        return 0
+    fi
+    if [[ -n "$PREVIOUS_IMAGE" ]]; then
+        if ! mv -fT -- "$PREVIOUS_IMAGE" "$APPIMAGE_PATH"; then
+            echo "Could not restore the previous AppImage. Recovery copy: $PREVIOUS_IMAGE" >&2
+            PREVIOUS_IMAGE=""
+            return 1
+        fi
+        PREVIOUS_IMAGE=""
+    fi
     ln -s "$PREVIOUS_RELEASE" "$new_link"
     mv -Tf "$new_link" "$CURRENT_LINK"
     echo "Restored the previous T3 Code release after the updated release failed to start." >&2
@@ -268,7 +287,7 @@ restore_previous_release() {
 
 update_existing_desktop_entries() {
     local desktop_file
-    local current_handler
+    local preferred_handler="${1:-t3code-launcher.desktop}"
     local applications_dir="${HOME}/.local/share/applications"
 
     # T3 Code regenerates com.t3tools.T3Code.desktop. Own a separate entry so
@@ -296,15 +315,31 @@ DESKTOP
             || echo "Warning: could not refresh the desktop application database." >&2
     fi
 
-    if have_cmd xdg-mime; then
-        current_handler="$(xdg-mime query default x-scheme-handler/t3code 2>/dev/null || true)"
-        case "$current_handler" in
-            ''|com.t3tools.T3Code.desktop|t3code-url-handler.desktop)
-                xdg-mime default t3code-launcher.desktop x-scheme-handler/t3code \
-                    || echo "Warning: could not register the T3 Code launcher URL handler." >&2
-                ;;
+    repair_url_handler "$preferred_handler"
+}
+
+preferred_url_handler() {
+    local handler
+    if have_cmd xdg-mime && handler="$(xdg-mime query default x-scheme-handler/t3code 2>/dev/null)"; then
+        case "$handler" in
+            ''|com.t3tools.T3Code.desktop|t3code-url-handler.desktop) ;;
+            *) printf '%s\n' "$handler"; return ;;
         esac
     fi
+    printf '%s\n' t3code-launcher.desktop
+}
+
+repair_url_handler() {
+    local current
+    have_cmd xdg-mime || return 0
+    current="$(xdg-mime query default x-scheme-handler/t3code 2>/dev/null)" || return 0
+    [[ "$current" != "$1" ]] || return 0
+    case "$current" in
+        ''|com.t3tools.T3Code.desktop|t3code-url-handler.desktop|t3code-launcher.desktop)
+            xdg-mime default "$1" x-scheme-handler/t3code \
+                || echo "Warning: could not restore the T3 Code URL handler." >&2
+            ;;
+    esac
 }
 
 fetch_latest_release_json() {
@@ -384,7 +419,13 @@ install_or_update_app() {
 
     chmod +x "$tmp_file"
     prepare_extracted_release "$tmp_file"
-    mv -f "$tmp_file" "$APPIMAGE_PATH"
+    # Retain the old inode until startup succeeds. Normal launches select
+    # their extraction by hashing the installed image, even after rollback.
+    if [[ -f "$APPIMAGE_PATH" ]]; then
+        ln -L -- "$APPIMAGE_PATH" "$tmp_file.previous"
+        PREVIOUS_IMAGE="$tmp_file.previous"
+    fi
+    mv -fT -- "$tmp_file" "$APPIMAGE_PATH"
     INSTALL_TMP=""
     UPDATED_THIS_RUN=true
     activate_release "$PREPARED_RELEASE"
@@ -439,7 +480,8 @@ wait_for_startup() {
 launch_once() {
     local log_file="$1"
     shift
-    local pid startup_status process_status
+    local pid startup_status process_status preferred_handler
+    preferred_handler="$(preferred_url_handler)"
 
     if [ "$BG" = true ]; then
         nohup "$@" >"$log_file" 2>&1 &
@@ -456,7 +498,7 @@ launch_once() {
     if [ "$startup_status" -eq 0 ]; then
         # The application can register its generated entry during startup.
         # Repair only after readiness, while the launch lock is still held.
-        update_existing_desktop_entries \
+        update_existing_desktop_entries "$preferred_handler" \
             || echo "Warning: could not refresh launcher integration after startup." >&2
     fi
     release_launch_lock
@@ -468,11 +510,14 @@ launch_once() {
             process_status=$?
         fi
         if [ "$process_status" -eq 0 ]; then
-            update_existing_desktop_entries \
+            update_existing_desktop_entries "$preferred_handler" \
                 || echo "Warning: could not refresh launcher integration after forwarding the request." >&2
             rm -f -- "$log_file"
             echo "T3 Code request was handled by an existing instance."
             return 0
+        fi
+        if [[ "$preferred_handler" != t3code-launcher.desktop ]]; then
+            repair_url_handler "$preferred_handler"
         fi
         return "$process_status"
     fi
@@ -502,41 +547,60 @@ launch_once() {
     return "$process_status"
 }
 
+is_t3_executable() {
+    local exe=$1 relative
+    case "$exe" in
+        "$APPIMAGE_PATH") return 0 ;;
+        "$RELEASES_DIR"/*)
+            relative="${exe#"$RELEASES_DIR"/}"
+            [[ "$relative" =~ ^[a-f0-9]{64}/(t3code|T3Code)$ ]]
+            ;;
+        *) [[ "$exe" =~ ^/tmp/\.mount_T3-[^/]+/t3code$ ]] ;;
+    esac
+}
+
+t3_process_matches() {
+    local pid=$1 uid=$2 exe
+    [[ "$(stat -c %u "/proc/$pid" 2>/dev/null)" == "$uid" ]] || return 1
+    exe="$(readlink -- "/proc/$pid/exe" 2>/dev/null)" || return 1
+    is_t3_executable "$exe"
+}
+
 recover_t3_processes() {
-    local uid pid cmdline
-    local pids=()
+    local uid pid pid_dir
+    local -a pids=() survivors=()
     uid="$(id -u)"
 
     for pid_dir in /proc/[0-9]*; do
         pid="${pid_dir#/proc/}"
-        [ "$pid" -ne "$$" ] || continue
-        [ "$(stat -c %u "$pid_dir" 2>/dev/null || echo -1)" = "$uid" ] || continue
-        cmdline="$(tr '\0' ' ' <"${pid_dir}/cmdline" 2>/dev/null || true)"
-        case "$cmdline" in
-            *"${INSTALL_DIR}/T3-Code.AppImage"*|*"${INSTALL_DIR}/releases/"*|*"/tmp/.mount_T3-"*"/t3code"*)
-                pids+=("$pid")
-                ;;
-        esac
+        [[ "$pid" != "$$" ]] || continue
+        t3_process_matches "$pid" "$uid" && pids+=("$pid")
     done
 
-    if [ "${#pids[@]}" -eq 0 ]; then
+    if (( ! ${#pids[@]} )); then
         echo "No T3 Code processes need recovery."
         return
     fi
 
     echo "Stopping T3 Code processes: ${pids[*]}" >&2
-    kill -TERM "${pids[@]}" 2>/dev/null || true
+    for pid in "${pids[@]}"; do
+        t3_process_matches "$pid" "$uid" && kill -TERM "$pid" 2>/dev/null || true
+    done
     for _ in 1 2 3 4 5; do
-        local survivors=()
+        survivors=()
         for pid in "${pids[@]}"; do
-            kill -0 "$pid" 2>/dev/null && survivors+=("$pid")
+            t3_process_matches "$pid" "$uid" && survivors+=("$pid")
         done
-        [ "${#survivors[@]}" -gt 0 ] || return
+        (( ${#survivors[@]} )) || return 0
         pids=("${survivors[@]}")
         sleep 1
     done
-    echo "Force-stopping unresponsive T3 Code processes: ${pids[*]}" >&2
-    kill -KILL "${pids[@]}" 2>/dev/null || true
+    for pid in "${pids[@]}"; do
+        if t3_process_matches "$pid" "$uid"; then
+            echo "Force-stopping unresponsive T3 Code process: $pid" >&2
+            kill -KILL "$pid" 2>/dev/null || true
+        fi
+    done
 }
 
 run_app() {
