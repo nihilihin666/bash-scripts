@@ -30,6 +30,7 @@ Usage: "$0" [--dry-run] <path-to.iso>
 
 Interactively selects a removable USB disk, unmounts any mounted filesystems
 on it, and writes the ISO to the whole disk with dd.
+Stops if swap, mounts, or backing disks for / and the ISO cannot be verified.
 
 Arguments:
   <path-to.iso>  Non-empty, readable ISO image to write to the selected USB disk.
@@ -104,7 +105,7 @@ validate_iso() {
   [[ "$ISO_PATH" == *.iso || "$ISO_PATH" == *.ISO ]] \
     || warn "the input filename does not end in .iso"
 
-  ISO_PATH="$(readlink -f -- "$ISO_PATH")"
+  IFS= read -r -d '' ISO_PATH < <(readlink -ez -- "$ISO_PATH") || die "cannot resolve ISO path"
 }
 
 require_interactive_terminal() {
@@ -112,22 +113,13 @@ require_interactive_terminal() {
 }
 
 discover_candidates() {
-  local name type size model transport removable is_readonly
+  local name type size model transport removable is_readonly listing
   CANDIDATE_NAMES=()
   CANDIDATE_SIZES=()
   CANDIDATE_MODELS=()
 
   # lsblk's machine-readable output is safer to parse than localized fdisk text.
-  while IFS=$'\t' read -r name type size model transport removable is_readonly; do
-    [[ "$type" == "disk" ]] || continue
-    [[ "$is_readonly" == "0" ]] || continue
-    [[ "$transport" == "usb" || "$removable" == "1" ]] || continue
-    [[ -b "$name" ]] || continue
-
-    CANDIDATE_NAMES+=("$name")
-    CANDIDATE_SIZES+=("$size")
-    CANDIDATE_MODELS+=("${model:-unknown model}")
-  done < <(lsblk --bytes --nodeps --paths --noheadings --pairs \
+  listing="$(lsblk --bytes --nodeps --paths --noheadings --pairs \
     --output NAME,TYPE,SIZE,MODEL,TRAN,RM,RO \
     | awk '
       {
@@ -140,11 +132,22 @@ discover_candidates() {
           sub(/^[^=]+="/, "", val)
           sub(/"$/, "", val)
           gsub(/\\"/, "\"", val)
+          gsub(/[|]/, " ", val)
           v[key] = val
           $0 = substr($0, RSTART + RLENGTH)
         }
-        printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", v["NAME"], v["TYPE"], v["SIZE"], v["MODEL"], v["TRAN"], v["RM"], v["RO"]
-      }')
+        printf "%s|%s|%s|%s|%s|%s|%s\n", v["NAME"], v["TYPE"], v["SIZE"], v["MODEL"], v["TRAN"], v["RM"], v["RO"]
+      }')" || die "could not enumerate disks"
+  while IFS='|' read -r name type size model transport removable is_readonly; do
+    [[ "$type" == "disk" ]] || continue
+    [[ "$is_readonly" == "0" ]] || continue
+    [[ "$transport" == "usb" || "$removable" == "1" ]] || continue
+    [[ -b "$name" ]] || continue
+
+    CANDIDATE_NAMES+=("$name")
+    CANDIDATE_SIZES+=("$size")
+    CANDIDATE_MODELS+=("${model:-unknown model}")
+  done <<< "$listing"
 
   (( ${#CANDIDATE_NAMES[@]} > 0 )) \
     || die "no writable removable/USB whole disks were found"
@@ -155,22 +158,47 @@ human_size() {
 }
 
 verify_no_active_swap() {
-  local node resolved_node swap_device resolved_swap
+  local nodes swaps node swap_device resolved
   local -A target_nodes=()
 
+  nodes="$(lsblk --list --noheadings --paths --output NAME "$TARGET")" ||
+    die "could not enumerate target devices for swap checks"
   while read -r node; do
-    [[ -n "$node" ]] || continue
-    resolved_node="$(readlink -f -- "$node" 2>/dev/null || true)"
-    [[ -n "$resolved_node" ]] && target_nodes[$resolved_node]=1
-  done < <(lsblk --list --noheadings --paths --output NAME "$TARGET")
+    [[ -n "$node" ]] || die "empty target device inventory"
+    resolved="$(readlink -e -- "$node")" || die "cannot resolve target device: $node"
+    target_nodes[$resolved]=1
+  done <<< "$nodes"
 
-  while read -r swap_device; do
-    [[ "$swap_device" == /dev/* ]] || continue
-    resolved_swap="$(readlink -f -- "$swap_device" 2>/dev/null || true)"
-    if [[ -n "$resolved_swap" && -n "${target_nodes[$resolved_swap]:-}" ]]; then
+  [[ -n "${target_nodes[$TARGET]:-}" ]] || die "target missing from swap device inventory"
+  swaps="$(swapon --noheadings --raw --show=NAME)" || die "cannot verify active swap"
+  while IFS= read -r swap_device; do
+    [[ -n "$swap_device" ]] || continue
+    if [[ "$swap_device" != /dev/* ]]; then
+      verify_backing_disk "$swap_device"
+      continue
+    fi
+    resolved="$(readlink -e -- "$swap_device")" || die "cannot resolve active swap: $swap_device"
+    if [[ -n "${target_nodes[$resolved]:-}" ]]; then
       die "refusing to write while $swap_device on the target disk is active swap"
     fi
-  done < <(swapon --noheadings --raw --show=NAME 2>/dev/null || true)
+  done <<< "$swaps"
+}
+
+verify_backing_disk() {
+  local source_path=$1 source_device parents parent_disk
+  source_device="$(findmnt --noheadings --output SOURCE --target "$source_path")" ||
+    die "cannot inspect the filesystem for $source_path"
+  [[ "$source_device" == /dev/* && "$source_device" != *$'\n'* ]] ||
+    die "cannot establish a unique backing device for $source_path"
+  # Btrfs sources may be reported as /dev/device[subvolume].
+  source_device="${source_device%%\[*}"
+  source_device="$(readlink -e -- "$source_device")" || die "cannot resolve device for $source_path"
+  parents="$(lsblk --inverse --list --noheadings --paths --output NAME,TYPE "$source_device" \
+    | awk '$2 == "disk" { print $1 }')" || die "cannot inspect disks for $source_path"
+  [[ -n "$parents" ]] || die "could not determine the backing disk for $source_path ($source_device)"
+  while read -r parent_disk; do
+    [[ "$parent_disk" != "$TARGET" ]] || die "refusing to overwrite the disk that contains $source_path"
+  done <<< "$parents"
 }
 
 choose_target() {
@@ -224,27 +252,8 @@ verify_target() {
   verify_no_active_swap
 
   # Refuse the disk that contains either / or the ISO, even if firmware reports it removable.
-  local source_path source_device resolved_device parent_disk found_parent
-  for source_path in / "$ISO_PATH"; do
-    source_device="$(findmnt --noheadings --output SOURCE --target "$source_path" 2>/dev/null \
-      | head -n 1 || true)"
-    # Btrfs sources may be reported as /dev/device[subvolume].
-    source_device="${source_device%%\[*}"
-    [[ "$source_device" == /dev/* ]] || continue
-    resolved_device="$(readlink -f -- "$source_device" 2>/dev/null || true)"
-    [[ -n "$resolved_device" ]] && source_device="$resolved_device"
-
-    found_parent=0
-    while read -r parent_disk; do
-      [[ -n "$parent_disk" ]] || continue
-      found_parent=1
-      [[ "$parent_disk" != "$TARGET" ]] \
-        || die "refusing to overwrite the disk that contains $source_path"
-    done < <(lsblk --inverse --list --noheadings --paths --output NAME,TYPE "$source_device" 2>/dev/null \
-      | awk '$2 == "disk" { print $1 }')
-    (( found_parent == 1 )) \
-      || die "could not determine the backing disk for $source_path ($source_device)"
-  done
+  verify_backing_disk /
+  verify_backing_disk "$ISO_PATH"
 
   (( TARGET_SIZE >= $(stat --format=%s "$ISO_PATH") )) \
     || die "the ISO is larger than the selected target"
@@ -289,24 +298,42 @@ prompt_dd_options() {
 }
 
 collect_mounts() {
-  local device mount_point device_is_mounted
-  local -A seen_mounts=()
+  local devices mounts device number mounted_number source mount_point extra
+  local -A seen_mounts=() mounted=()
+  local target_seen=0
 
   MOUNT_POINTS=()
   MOUNT_DEVICES=()
-  while read -r device; do
-    [[ -n "$device" ]] || continue
-    device_is_mounted=0
+  devices="$(lsblk --list --noheadings --paths --output NAME,MAJ:MIN "$TARGET")" ||
+    die "cannot enumerate target devices for mount checks"
+  # Query the complete table so an unsuccessful query cannot mean "no matches".
+  mounts="$(findmnt --raw --noheadings --output MAJ:MIN,SOURCE,TARGET)" ||
+    die "cannot read the mount table"
+  while read -r mounted_number source mount_point extra; do
+    [[ "$mounted_number" =~ ^[0-9]+:[0-9]+$ && -n "$mount_point" && -z "$extra" ]] ||
+      die "incomplete mount table"
+    mounted[$mounted_number]+="$mount_point"$'\n'
+    # Btrfs subvolumes can have a different device number from their source.
+    if [[ "$source" == /dev/* ]]; then
+      source="${source%%\[*}"
+      mounted[$source]+="$mount_point"$'\n'
+    fi
+  done <<< "$mounts"
+  while read -r device number extra; do
+    [[ -n "$device" && "$number" =~ ^[0-9]+:[0-9]+$ && -z "$extra" ]] ||
+      die "incomplete target device inventory"
+    [[ "$device" != "$TARGET" ]] || target_seen=1
+    [[ -n "${mounted[$number]:-}${mounted[$device]:-}" ]] || continue
+    MOUNT_DEVICES+=("$device")
     while IFS= read -r mount_point; do
       [[ -n "$mount_point" ]] || continue
-      device_is_mounted=1
       if [[ -z "${seen_mounts[$mount_point]:-}" ]]; then
         MOUNT_POINTS+=("$mount_point")
         seen_mounts[$mount_point]=1
       fi
-    done < <(findmnt --raw --noheadings --source "$device" --output TARGET 2>/dev/null || true)
-    (( device_is_mounted == 0 )) || MOUNT_DEVICES+=("$device")
-  done < <(lsblk --list --noheadings --paths --output NAME "$TARGET" | awk 'NF { print $1 }')
+    done <<< "${mounted[$number]:-}${mounted[$device]:-}"
+  done <<< "$devices"
+  (( target_seen )) || die "target missing from mount device inventory"
 }
 
 build_dd_command() {
@@ -373,7 +400,7 @@ main() {
   local command
 
   parse_args "$@"
-  for command in awk dd fdisk findmnt head lsblk numfmt readlink stat swapon umount xargs; do
+  for command in awk dd fdisk findmnt lsblk numfmt readlink stat swapon umount xargs; do
     require_command "$command"
   done
   require_interactive_terminal

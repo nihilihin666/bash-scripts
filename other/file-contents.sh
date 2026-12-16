@@ -16,6 +16,7 @@ OUTPUT_TMP=""
 usage() {
     cat <<EOF
 Combine text file contents below a directory into one listing.
+Output must be a regular file or a new name. Symlinks are refused.
 
 Usage:
   $0 /target/dir [output_filename]
@@ -47,9 +48,14 @@ parse_args() {
 
     TARGET_DIR="$1"
     if [[ $# -eq 2 ]]; then
-        [[ "$2" != */* && "$2" != "." && "$2" != ".." ]] \
+        [[ -n "$2" && "$2" != */* && "$2" != "." && "$2" != ".." ]] \
             || die "output_filename must be a filename, not a path: $2"
-        OUT_PATH="$(readlink -m -- "${TARGET_DIR%/}/$2")"
+        local root
+        IFS= read -r -d '' root < <(readlink -ez -- "$TARGET_DIR") || die "cannot resolve directory"
+        OUT_PATH="${root%/}/$2"
+        if [[ -L "$OUT_PATH" || ( -e "$OUT_PATH" && ! -f "$OUT_PATH" ) ]]; then
+            die "refusing symbolic link or non-regular output: $OUT_PATH"
+        fi
     fi
 }
 
@@ -84,9 +90,12 @@ emit_contents() {
     local excluded_final="${2:-}"
     local file abs_file
 
-    cd "$TARGET_DIR"
-    while IFS= read -r -d '' file; do
-        abs_file="$(readlink -f -- "$file" 2>/dev/null || true)"
+    local -a files
+    CDPATH='' cd -P -- "$TARGET_DIR"
+    mapfile -d '' -t files < <(find_candidate_files)
+    wait "$!" || die "could not enumerate all files in $TARGET_DIR"
+    for file in "${files[@]}"; do
+        abs_file="${PWD%/}/${file#./}"
         if [[ -n "$excluded_output" && "$abs_file" == "$excluded_output" ]]; then
             continue
         fi
@@ -106,7 +115,7 @@ emit_contents() {
         printf '%s%s%s\n\n' "$FILE_TITLE_PREFIX" "${file#./}" "$FILE_TITLE_SUFFIX"
         cat -- "$file"
         printf '\n\n'
-    done < <(find_candidate_files)
+    done
 }
 
 cleanup_output_tmp() {
@@ -124,10 +133,7 @@ apply_output_metadata() {
         if [[ ${EUID:-$(id -u)} -eq 0 ]]; then
             chown --reference="$OUT_PATH" "$OUTPUT_TMP"
         elif [[ "$(stat -c '%u' "$OUT_PATH")" -ne "$(id -u)" ]]; then
-            cp -- "$OUTPUT_TMP" "$OUT_PATH"
-            rm -f -- "$OUTPUT_TMP"
-            OUTPUT_TMP=""
-            return 1
+            die "cannot atomically preserve another user's ownership: $OUT_PATH"
         fi
     else
         current_umask="$(umask)"
@@ -140,7 +146,7 @@ apply_output_metadata() {
 write_output_file() {
     local output_fd
 
-    OUTPUT_TMP="$(mktemp --tmpdir="$(dirname -- "$OUT_PATH")" ".$(basename -- "$OUT_PATH").tmp.XXXXXX")"
+    OUTPUT_TMP="$(mktemp --tmpdir="${OUT_PATH%/*}/" ".${OUT_PATH##*/}.tmp.XXXXXX")"
     trap cleanup_output_tmp EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
@@ -149,17 +155,16 @@ write_output_file() {
     emit_contents "$OUTPUT_TMP" "$OUT_PATH" >&"$output_fd"
     exec {output_fd}>&-
 
-    if apply_output_metadata; then
-        mv -f -- "$OUTPUT_TMP" "$OUT_PATH"
-        OUTPUT_TMP=""
-    fi
+    apply_output_metadata
+    mv -fT -- "$OUTPUT_TMP" "$OUT_PATH"
+    OUTPUT_TMP=""
     trap - EXIT INT TERM
 }
 
 main() {
     parse_args "$@"
     validate_args
-    STDOUT_PATH="$(readlink -f -- "/proc/$$/fd/1" 2>/dev/null || true)"
+    IFS= read -r -d '' STDOUT_PATH < <(readlink -fz -- "/proc/$$/fd/1" 2>/dev/null) || STDOUT_PATH=""
 
     if [[ -n "$OUT_PATH" ]]; then
         write_output_file

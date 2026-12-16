@@ -16,6 +16,7 @@ COMPLETED_NEW=()
 usage() {
     cat <<EOF
 Rename files in a directory to dash-case, with optional recursive processing.
+Skip existing names, including dangling symlinks. Stop on incomplete discovery.
 
 Usage: $0 [options] <directory>
 
@@ -164,20 +165,20 @@ rename_file() {
     local file_path="$1"
     local directory old_name new_name new_path
 
-    directory="$(dirname -- "$file_path")"
-    old_name="$(basename -- "$file_path")"
+    directory="${file_path%/*}"
+    old_name="${file_path##*/}"
     new_name="$(normalize_filename "$old_name")"
     if [[ -z "$new_name" || "$old_name" == "$new_name" ]]; then
         return 0
     fi
 
     new_path="$directory/$new_name"
-    if [[ -e "$new_path" ]]; then
+    if [[ -e "$new_path" || -L "$new_path" ]]; then
         echo "Skip: target already exists: $new_path" >&2
         return 0
     fi
 
-    if ! mv -- "$file_path" "$new_path"; then
+    if ! mv -nT -- "$file_path" "$new_path" || [[ -e "$file_path" ]]; then
         echo "Error: failed to rename: $file_path -> $new_path" >&2
         return 1
     fi
@@ -199,8 +200,9 @@ rollback_completed_renames() {
 
     set +e
     for ((index=${#COMPLETED_OLD[@]} - 1; index>=0; index--)); do
-        if [[ -e "${COMPLETED_NEW[$index]}" && ! -e "${COMPLETED_OLD[$index]}" ]]; then
-            mv -- "${COMPLETED_NEW[$index]}" "${COMPLETED_OLD[$index]}" || rollback_failed=1
+        if ! mv -nT -- "${COMPLETED_NEW[$index]}" "${COMPLETED_OLD[$index]}" ||
+            [[ -e "${COMPLETED_NEW[$index]}" ]]; then
+            rollback_failed=1
         fi
     done
     if [[ "$rollback_failed" -eq 0 ]]; then
@@ -222,12 +224,17 @@ on_rename_exit() {
 perform_renames() {
     local file_path
 
+    local -a files
+    [[ "$TARGET_DIR" != -* ]] || TARGET_DIR="./$TARGET_DIR"
+    mapfile -d '' -t files < <(find_target_files)
+    wait "$!" || die "could not enumerate all files in $TARGET_DIR"
+
     trap on_rename_exit EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
-    while IFS= read -r -d '' file_path; do
+    for file_path in "${files[@]}"; do
         rename_file "$file_path"
-    done < <(find_target_files)
+    done
     RENAME_SUCCESS=1
     trap - EXIT INT TERM
 }

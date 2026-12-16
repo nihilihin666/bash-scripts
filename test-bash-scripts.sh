@@ -19,7 +19,7 @@ test discovery, while Bash static checks still apply. Symlinks, Git metadata,
 Python caches, and virtual environments containing pyvenv.cfg are not traversed.
 
 Exit status: 0 when all checks pass (test skips are allowed), 1 for failed checks
-or no discovered suites, 2 for usage, missing tools, or discovery errors.
+or a missing or empty test suite, 2 for usage, missing tools, or discovery errors.
 Results are printed to the terminal; no persistent report is created."
 }
 
@@ -70,6 +70,8 @@ for filename in sys.argv[2:]:
     spec.loader.exec_module(module)
     suite.addTests(loader.loadTestsFromModule(module))
 result = unittest.TextTestRunner(verbosity=2).run(suite)
+if not result.testsRun:
+    sys.exit(f"No tests ran in {directory}")
 sys.exit(0 if result.wasSuccessful() else 1)
 '''
 

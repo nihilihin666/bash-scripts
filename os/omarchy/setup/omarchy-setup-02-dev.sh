@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# Add Jujutsu and ShellCheck to the Omarchy development environment.
+# Add Jujutsu, ShellCheck, and VS Code to the Omarchy development environment.
 
 usage() {
   cat <<HELP
 Usage: $0 [--dry-run]
 
-Install missing Jujutsu (jj) and ShellCheck, check Jujutsu identity settings,
+Install missing Jujutsu (jj), ShellCheck, and VS Code, check Jujutsu identity settings,
 and report existing Omarchy development tools. Run as your normal Omarchy user.
+Offer to enable Docker without sudo through Omarchy's confirmation prompt.
 
   --dry-run   Show planned installs without changing the system.
   -h, --help  Show this help.
@@ -83,6 +84,27 @@ report_omarchy_tools() {
   fi
 }
 
+offer_sudoless_docker() {
+  command -v docker >/dev/null 2>&1 || return 0
+  if (( dry_run )); then
+    printf '[plan] Offer Docker access without sudo if the account is not in the docker group.\n'
+    return 0
+  fi
+
+  local user account_groups session_groups
+  user=$(id -un) || return 1
+  account_groups=$(id -nG "$user") || return 1
+  if [[ " $account_groups " == *' docker '* ]]; then
+    session_groups=$(id -nG) || return 1
+    if [[ " $session_groups " != *' docker '* ]]; then
+      printf '[action] Reboot to apply your Docker group membership.\n'
+    fi
+    return 0
+  fi
+
+  USER="$user" OMARCHY_DEFER_REBOOT=1 omarchy setup security sudoless docker
+}
+
 main() {
   local dry_run=0 failed=0
   while (( $# )); do
@@ -103,7 +125,9 @@ main() {
     failed=1
   fi
   ensure_tool shellcheck shellcheck || failed=1
+  ensure_tool code visual-studio-code-bin || failed=1
   report_omarchy_tools
+  offer_sudoless_docker || failed=1
   return "$failed"
 }
 

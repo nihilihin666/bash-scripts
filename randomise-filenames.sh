@@ -26,6 +26,7 @@ Options:
   -h, --help         Show this help.
       --             End options; treat remaining values as positional arguments.
 
+Restore refuses symlinks and aliased paths. Keep the original directory structure.
 Undo maps are saved under: \$HOME/bash-scripts-output/
 EOF
 }
@@ -116,22 +117,8 @@ decode_into() {
 
 is_safe_relative_path() {
     local path="$1"
-    local component
     [[ -n "$path" && "$path" != /* ]] || return 1
-    IFS='/' read -r -a components <<< "$path"
-    for component in "${components[@]}"; do
-        [[ "$component" != ".." ]] || return 1
-    done
-}
-
-relative_to_root() {
-    local root="$1"
-    local path="$2"
-    if [[ "$root" == "/" ]]; then
-        printf '%s' "${path#/}"
-    else
-        printf '%s' "${path#"$root"/}"
-    fi
+    [[ "/$path/" != */../* && "/$path/" != */./* && "/$path/" != *//* ]]
 }
 
 path_is_within_root() {
@@ -150,15 +137,6 @@ random_7_digit_number() {
     echo $((value % 9000000 + 1000000))
 }
 
-extension_of() {
-    local basename="$1"
-    if [[ "$basename" != *.* || "$basename" == *. || "$basename" == .* && "$basename" != *.*.* ]]; then
-        echo ""
-    else
-        echo ".${basename##*.}"
-    fi
-}
-
 declare -a source_paths=()
 declare -a destination_paths=()
 declare -a temporary_paths=()
@@ -166,6 +144,7 @@ declare -a staging_dirs=()
 declare -A original_paths=()
 TRANSACTION_SUCCESS=0
 TRANSACTION_STARTED=0
+LAST_FINAL_MOVE=-1
 MAP_FILE=""
 REMOVE_MAP_ON_SUCCESS=0
 
@@ -176,18 +155,25 @@ cleanup_empty_staging() {
     done
 }
 
+move_without_replace() {
+    mv -nT -- "$1" "$2" || return "$?"
+    # Some mv versions report success on a no-clobber skip.
+    [[ ! -e "$1" && ! -L "$1" ]]
+}
+
 rollback_transaction() {
     local i rollback_failed=0
     set +e
 
-    for ((i=${#source_paths[@]} - 1; i>=0; i--)); do
-        if [[ -e "${destination_paths[$i]}" && ! -e "${temporary_paths[$i]}" ]]; then
-            mv -- "${destination_paths[$i]}" "${temporary_paths[$i]}" || rollback_failed=1
+    # Until staging is complete, destinations might still be untouched sources.
+    for ((i=LAST_FINAL_MOVE; i>=0; i--)); do
+        if [[ ! -e "${temporary_paths[$i]}" ]]; then
+            move_without_replace "${destination_paths[$i]}" "${temporary_paths[$i]}" || rollback_failed=1
         fi
     done
     for ((i=${#source_paths[@]} - 1; i>=0; i--)); do
-        if [[ -e "${temporary_paths[$i]}" && ! -e "${source_paths[$i]}" ]]; then
-            mv -- "${temporary_paths[$i]}" "${source_paths[$i]}" || rollback_failed=1
+        if [[ -e "${temporary_paths[$i]}" ]]; then
+            move_without_replace "${temporary_paths[$i]}" "${source_paths[$i]}" || rollback_failed=1
         fi
     done
     cleanup_empty_staging
@@ -222,16 +208,18 @@ cleanup_before_transaction() {
 
 run_transaction() {
     local i
+    LAST_FINAL_MOVE=-1
     TRANSACTION_STARTED=1
     trap on_transaction_exit EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
 
     for i in "${!source_paths[@]}"; do
-        mv -- "${source_paths[$i]}" "${temporary_paths[$i]}"
+        move_without_replace "${source_paths[$i]}" "${temporary_paths[$i]}"
     done
     for i in "${!temporary_paths[@]}"; do
-        mv -- "${temporary_paths[$i]}" "${destination_paths[$i]}"
+        LAST_FINAL_MOVE=$i
+        move_without_replace "${temporary_paths[$i]}" "${destination_paths[$i]}"
     done
 
     TRANSACTION_SUCCESS=1
@@ -242,7 +230,7 @@ run_transaction() {
 reverse_from_map() {
     local map="$1"
     local owner kind first second extra decoded_root="" old_rel new_rel
-    local root=""
+    local root="" source destination
     local line_number=0 i staging_dir
     local header_seen=0
     declare -A current_sources=()
@@ -294,14 +282,19 @@ reverse_from_map() {
 
     [[ "$header_seen" -eq 1 ]] || { echo "Error: map header is missing" >&2; exit 1; }
     [[ -n "$root" && -d "$root" ]] || { echo "Error: map root is unavailable: ${root:-<missing>}" >&2; exit 1; }
-    root="$(readlink -f -- "$root")"
+    IFS= read -r -d '' root < <(readlink -fz -- "$decoded_root") || die "cannot resolve map root"
+    [[ "$root" == "$decoded_root" ]] || die "map root was redirected"
     [[ ${#source_paths[@]} -gt 0 ]] || { echo "Error: map contains no file records" >&2; exit 1; }
 
     for i in "${!source_paths[@]}"; do
-        source_paths[i]="$(readlink -m -- "$root/${source_paths[i]}")"
-        destination_paths[i]="$(readlink -m -- "$root/${destination_paths[i]}")"
+        source="${root%/}/${source_paths[i]}"
+        destination="${root%/}/${destination_paths[i]}"
+        IFS= read -r -d '' "source_paths[i]" < <(readlink -mz -- "$source") || die "cannot resolve source"
+        IFS= read -r -d '' "destination_paths[i]" < <(readlink -mz -- "$destination") || die "cannot resolve destination"
         path_is_within_root "$root" "${source_paths[$i]}" || { echo "Error: randomized path escapes the map root" >&2; exit 1; }
         path_is_within_root "$root" "${destination_paths[$i]}" || { echo "Error: original path escapes the map root" >&2; exit 1; }
+        [[ "${source_paths[i]}" == "$source" && "${destination_paths[i]}" == "$destination" &&
+            ! -L "$source" && ! -L "$destination" ]] || die "symlink or alias in map path"
         current_sources["${source_paths[$i]}"]=1
     done
     for i in "${!source_paths[@]}"; do
@@ -316,7 +309,7 @@ reverse_from_map() {
     staging_dirs=()
     original_paths=()
     for i in "${!source_paths[@]}"; do
-        staging_dir="$(mktemp -d "$(dirname -- "${source_paths[$i]}")/.randomise-filenames-reverse.XXXXXX")"
+        staging_dir="$(mktemp -d "${source_paths[i]%/*}/.randomise-filenames-reverse.XXXXXX")"
         staging_dirs+=("$staging_dir")
         temporary_paths+=("$staging_dir/file")
     done
@@ -341,16 +334,17 @@ reset_transaction_state() {
 collect_source_paths() {
     local root_dir="$1"
     local map_dir_abs="$2"
-    local filepath abs_file
-
-    while IFS= read -r -d '' filepath; do
-        abs_file="$(readlink -f -- "$filepath")"
-        case "$abs_file/" in
+    local filepath
+    local -a files
+    mapfile -d '' -t files < <(find "$root_dir" -type f -print0)
+    wait "$!" || die "could not enumerate all files in $root_dir"
+    for filepath in "${files[@]}"; do
+        case "$filepath/" in
             "$map_dir_abs/"*) continue ;;
         esac
-        source_paths+=("$abs_file")
-        original_paths["$abs_file"]=1
-    done < <(find "$root_dir" -type f -print0)
+        source_paths+=("$filepath")
+        original_paths["$filepath"]=1
+    done
 }
 
 plan_random_destinations() {
@@ -359,13 +353,17 @@ plan_random_destinations() {
 
     for index in "${!source_paths[@]}"; do
         source="${source_paths[$index]}"
-        source_dir="$(dirname -- "$source")"
-        source_name="$(basename -- "$source")"
-        extension="$(extension_of "$source_name")"
+        source_dir="${source%/*}"
+        source_name="${source##*/}"
+        extension=""
+        if [[ "$source_name" == *.* && "$source_name" != *. &&
+              ( "$source_name" != .* || "$source_name" == *.*.* ) ]]; then
+            extension=".${source_name##*.}"
+        fi
         while :; do
             final_path="$source_dir/${PREFIX}$(random_7_digit_number)${extension}"
             if [[ -z "${reserved_final_paths[$final_path]+x}" ]] \
-                && { [[ ! -e "$final_path" ]] || [[ -n "${original_paths[$final_path]+x}" ]]; }; then
+                && { [[ ! -e "$final_path" && ! -L "$final_path" ]] || [[ -n "${original_paths[$final_path]+x}" ]]; }; then
                 reserved_final_paths["$final_path"]=1
                 break
             fi
@@ -379,19 +377,22 @@ plan_random_destinations() {
 
 create_undo_map() {
     local root_dir="$1"
-    local index old_rel new_rel
+    local index old_rel new_rel encoded_root encoded_old encoded_new
 
+    encoded_root="$(encode_path "$root_dir")" || die "cannot encode map root"
     mkdir -p "$MAP_DIR"
     REMOVE_MAP_ON_SUCCESS=1
     MAP_FILE="$(mktemp "$MAP_DIR/randomise-filenames-$(date +%Y%m%d-%H%M%S).XXXXXX.map")"
     chmod 600 "$MAP_FILE"
     {
         echo 'randomise-filenames-map-v1'
-        printf 'root\t%s\n' "$(encode_path "$root_dir")"
+        printf 'root\t%s\n' "$encoded_root"
         for index in "${!source_paths[@]}"; do
-            old_rel="$(relative_to_root "$root_dir" "${source_paths[$index]}")"
-            new_rel="$(relative_to_root "$root_dir" "${destination_paths[$index]}")"
-            printf 'file\t%s\t%s\n' "$(encode_path "$old_rel")" "$(encode_path "$new_rel")"
+            old_rel="${source_paths[index]#"${root_dir%/}"/}"
+            new_rel="${destination_paths[index]#"${root_dir%/}"/}"
+            encoded_old="$(encode_path "$old_rel")" || die "cannot encode original path"
+            encoded_new="$(encode_path "$new_rel")" || die "cannot encode randomized path"
+            printf 'file\t%s\t%s\n' "$encoded_old" "$encoded_new"
             printf '# %q -> %q\n' "$old_rel" "$new_rel"
         done
     } > "$MAP_FILE"
@@ -415,8 +416,8 @@ randomise_forward() {
     local root_dir map_dir_abs
 
     [[ -d "$DIR" ]] || { echo "Error: '$DIR' is not a directory" >&2; exit 2; }
-    root_dir="$(readlink -f -- "$DIR")"
-    map_dir_abs="$(readlink -m -- "$MAP_DIR")"
+    IFS= read -r -d '' root_dir < <(readlink -fz -- "$DIR") || die "cannot resolve directory"
+    IFS= read -r -d '' map_dir_abs < <(readlink -mz -- "$MAP_DIR") || die "cannot resolve map directory"
     collect_source_paths "$root_dir" "$map_dir_abs"
     if [[ ${#source_paths[@]} -eq 0 ]]; then
         echo "No files found in '$DIR'."

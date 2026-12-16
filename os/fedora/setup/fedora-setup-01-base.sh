@@ -28,6 +28,7 @@ Options:
   -h, --help  Show this help.
 
 Run through sudo from your normal user account.
+Shell setup runs as that user and refuses a symlinked or unowned .bashrc.
 EOF
 }
 
@@ -70,7 +71,7 @@ resolve_execution_context() {
 
   ORIGINAL_USER="${SUDO_USER:-${USER:-}}"
   [[ -n "$ORIGINAL_USER" ]] || die "could not determine the normal user account."
-  if [[ "$DRY_RUN" -ne 1 && -z "${SUDO_USER:-}" ]]; then
+  if [[ "$DRY_RUN" -ne 1 ]] && { [[ -z "${SUDO_USER:-}" ]] || [[ ! "$(id -u "$ORIGINAL_USER")" =~ ^[1-9][0-9]*$ ]]; }; then
     die "run this script using sudo from a normal user account."
   fi
 
@@ -175,13 +176,6 @@ ensure_pkg_if_available() {
   if (( ${#missing[@]} > 0 )); then
     warn "Skipping unavailable package(s): ${missing[*]}"
   fi
-}
-
-append_line_if_missing() {
-  local file="$1"
-  local line="$2"
-  touch "$file"
-  grep -Fqx "$line" "$file" || echo "$line" >> "$file"
 }
 
 is_flatpak_app_installed() {
@@ -802,41 +796,54 @@ install_optional_apps() {
 configure_shell_tools() {
   log "Configuring shell helpers for $ORIGINAL_USER"
 
-  local bashrc="$ORIGINAL_HOME/.bashrc"
+  # All checks and writes happen after dropping privileges, including creation.
+  runuser -u "$ORIGINAL_USER" -- env -i HOME="$ORIGINAL_HOME" PATH=/usr/bin:/bin \
+    bash -e -s <<'SHELL_SETUP'
+  bashrc="$HOME/.bashrc"
+  if [[ -L "$bashrc" || ( -e "$bashrc" && ( ! -f "$bashrc" || ! -O "$bashrc" ) ) ]]; then
+    echo "Refusing symlinked, non-regular or unowned $bashrc" >&2
+    exit 1
+  fi
+  touch -- "$bashrc"
+  append_line_if_missing() {
+    if ! grep -Fqx -- "$1" "$bashrc"; then
+      printf '%s\n' "$1" >> "$bashrc"
+    fi
+  }
+  warn() { echo "[WARN] $*" >&2; }
 
-  append_line_if_missing "$bashrc" ''
-  append_line_if_missing "$bashrc" '# User-local executables'
+  append_line_if_missing ''
+  append_line_if_missing '# User-local executables'
   # These expressions must remain literal for the user's future shell.
   # shellcheck disable=SC2016
-  append_line_if_missing "$bashrc" 'export PATH="$HOME/.local/bin:$PATH"'
+  append_line_if_missing 'export PATH="$HOME/.local/bin:$PATH"'
 
-  append_line_if_missing "$bashrc" ''
-  append_line_if_missing "$bashrc" '# Ignore consecutive duplicates and commands starting with a space in history'
+  append_line_if_missing ''
+  append_line_if_missing '# Ignore consecutive duplicates and commands starting with a space in history'
   # Preserve existing options and avoid duplicates when .bashrc is sourced again.
   # shellcheck disable=SC2016
-  append_line_if_missing "$bashrc" 'case ":${HISTCONTROL-}:" in *:ignoredups:*|*:ignoreboth:*) ;; *) HISTCONTROL="${HISTCONTROL:+$HISTCONTROL:}ignoredups" ;; esac'
+  append_line_if_missing 'case ":${HISTCONTROL-}:" in *:ignoredups:*|*:ignoreboth:*) ;; *) HISTCONTROL="${HISTCONTROL:+$HISTCONTROL:}ignoredups" ;; esac'
   # shellcheck disable=SC2016
-  append_line_if_missing "$bashrc" 'case ":${HISTCONTROL-}:" in *:ignorespace:*|*:ignoreboth:*) ;; *) HISTCONTROL="${HISTCONTROL:+$HISTCONTROL:}ignorespace" ;; esac'
+  append_line_if_missing 'case ":${HISTCONTROL-}:" in *:ignorespace:*|*:ignoreboth:*) ;; *) HISTCONTROL="${HISTCONTROL:+$HISTCONTROL:}ignorespace" ;; esac'
 
   if command -v zoxide >/dev/null 2>&1; then
-    append_line_if_missing "$bashrc" ''
-    append_line_if_missing "$bashrc" '# zoxide'
+    append_line_if_missing ''
+    append_line_if_missing '# zoxide'
     # shellcheck disable=SC2016
-    append_line_if_missing "$bashrc" 'eval "$(zoxide init bash)"'
+    append_line_if_missing 'eval "$(zoxide init bash)"'
   else
     warn "zoxide is unavailable; its shell initialization was not added."
   fi
 
   if command -v direnv >/dev/null 2>&1; then
-    append_line_if_missing "$bashrc" ''
-    append_line_if_missing "$bashrc" '# direnv'
+    append_line_if_missing ''
+    append_line_if_missing '# direnv'
     # shellcheck disable=SC2016
-    append_line_if_missing "$bashrc" 'eval "$(direnv hook bash)"'
+    append_line_if_missing 'eval "$(direnv hook bash)"'
   else
     warn "direnv is unavailable; its shell initialization was not added."
   fi
-
-  chown "$ORIGINAL_USER":"$(id -gn "$ORIGINAL_USER")" "$bashrc"
+SHELL_SETUP
 }
 
 print_summary() {

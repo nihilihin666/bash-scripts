@@ -16,7 +16,8 @@ Usage: $0 [--help]
 Options:
   -h, --help  Show this help.
 
-Run as your normal user, without sudo.
+Run as your normal user, without sudo. For npm, a stale active CLI is
+reported as an error even if the package in the chosen prefix is current.
 EOF
 }
 
@@ -115,26 +116,30 @@ install_update() {
     npm install -g --prefix "$install_prefix" "${PACKAGE}@latest"
 }
 
+check_active_cli() {
+    local prefix=$1 expected=$2 active version
+    if ! active="$(command -v codex)"; then
+        die "codex is not on PATH. Add $prefix/bin to PATH and check codex --version."
+    fi
+    version="$(codex --version)" || die "cannot check the active Codex CLI at $active."
+    if [[ "${version##* }" != "$expected" ]]; then
+        die "active Codex at $active reports '$version', expected $expected. Check PATH and put $prefix/bin first."
+    fi
+}
+
 verify_update() {
     local install_prefix="$1"
     local expected_version="$2"
     local updated_version
 
     print_section "Updated versions"
-    if command -v codex >/dev/null 2>&1; then
-        codex --version
-    else
-        echo "codex command still not found"
-    fi
-
     npm list -g --prefix "$install_prefix" "$PACKAGE" --depth=0 || true
     updated_version="$(get_installed_version "$install_prefix")"
     [[ "$updated_version" == "$expected_version" ]] \
         || die "npm reports ${updated_version:-no installed version}, expected $expected_version."
 
-    if command -v codex >/dev/null 2>&1; then
-        echo "Active codex binary: $(command -v codex)"
-    fi
+    check_active_cli "$install_prefix" "$expected_version"
+    echo "Active codex binary: $(command -v codex)"
 }
 
 codex_provider() {
@@ -198,6 +203,7 @@ main() {
     install_prefix="$(resolve_install_prefix)"
     installed_version="$(get_installed_version "$install_prefix")"
     if [[ "$installed_version" == "$latest_version" ]]; then
+        check_active_cli "$install_prefix" "$latest_version"
         echo "Codex is already up to date."
         return 0
     fi
@@ -207,7 +213,11 @@ main() {
     esac
 
     install_update "$install_prefix"
-    export PATH="$install_prefix/bin:$PATH"
+    hash -r
+    # A new installation may need PATH setup. Never mask a stale active CLI.
+    if ! command -v codex >/dev/null 2>&1; then
+        export PATH="$install_prefix/bin:$PATH"
+    fi
     echo
     verify_update "$install_prefix" "$latest_version"
 

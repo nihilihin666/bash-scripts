@@ -24,7 +24,6 @@ PRINT_ALL=0
 readonly OUTPUT_DIR="$HOME/bash-scripts-output"
 readonly OUTPUT_FILE="$OUTPUT_DIR/system-info.txt"
 
-REPORT_FILE=""
 REPORT_TMP=""
 LSCPU_CACHE=""
 LSPCI_NNK_CACHE=""
@@ -41,6 +40,8 @@ Options:
   --min        Show a more minimal console report
   --print-all  Write a fuller report to ~/bash-scripts-output/system-info.txt
   -h, --help   Show this help
+
+Unavailable diagnostics are reported in place. Failure to save the report exits nonzero.
 EOF
 }
 
@@ -115,7 +116,7 @@ append_file_header() {
         echo "============================================================"
         echo "$1"
         echo "============================================================"
-    } >> "$REPORT_FILE"
+    }
 }
 
 append_file_cmd() {
@@ -126,14 +127,14 @@ append_file_cmd() {
         echo
         echo "--- $label ---"
         "$@" 2>&1 || echo "Unavailable / failed"
-    } >> "$REPORT_FILE"
+    }
 }
 
 append_file_text() {
     {
         echo
         cat
-    } >> "$REPORT_FILE"
+    }
 }
 
 append_file_block() {
@@ -148,7 +149,7 @@ append_file_block() {
         else
             echo "Unavailable / failed"
         fi
-    } >> "$REPORT_FILE"
+    }
 }
 
 cleanup_report_tmp() {
@@ -878,17 +879,12 @@ get_loaded_modules() {
     lsmod | head -n 200
 }
 
-write_full_report_file() {
-    mkdir -p "$OUTPUT_DIR"
-    REPORT_TMP="$(mktemp "$OUTPUT_DIR/.system-info.txt.tmp.XXXXXX")"
-    REPORT_FILE="$REPORT_TMP"
-    : > "$REPORT_FILE"
-
+generate_report() {
     append_file_header "PACKAGE MANAGER DETECTION"
     {
         echo "Detected package manager: $(detect_pkg_manager)"
         echo
-    } >> "$REPORT_FILE"
+    }
 
     append_file_header "BASIC SYSTEM"
     append_file_text <<EOF
@@ -904,11 +900,11 @@ $(hostname 2>/dev/null || echo unavailable)
 --- OS Release ---
 EOF
     if [ -f /etc/os-release ]; then
-        cat /etc/os-release >> "$REPORT_FILE"
-        echo >> "$REPORT_FILE"
+        cat /etc/os-release
+        echo
     else
-        echo "/etc/os-release not found" >> "$REPORT_FILE"
-        echo >> "$REPORT_FILE"
+        echo "/etc/os-release not found"
+        echo
     fi
 
     append_file_cmd "Kernel" uname -a
@@ -950,7 +946,7 @@ EOF
                 echo "Could not determine current session ID"
             fi
             echo
-        } >> "$REPORT_FILE"
+        }
     fi
 
     append_file_header "CPU / MEMORY"
@@ -966,7 +962,7 @@ EOF
         echo
         echo "--- Current renderer summary ---"
         get_gpu_current_renderer_summary
-    } >> "$REPORT_FILE"
+    }
     append_file_cmd "PCI graphics devices" get_pci_graphics_context
     append_file_cmd "PCI graphics devices verbose" get_pci_graphics_verbose
     append_file_block "OpenGL / renderer (glxinfo -B)" "$GLXINFO_CACHE"
@@ -998,17 +994,23 @@ EOF
     append_file_cmd "IP addresses" ip addr
     append_file_cmd "Routes" ip route
 
+}
+
+write_full_report_file() {
+    mkdir -p -- "$OUTPUT_DIR" || return 1
+    REPORT_TMP="$(mktemp "$OUTPUT_DIR/.system-info.txt.tmp.XXXXXX")" || return 1
+    # Keep unavailable diagnostics nonfatal but check the report writer itself.
+    (set -o pipefail; generate_report | cat > "$REPORT_TMP") || return 1
     if [ -e "$OUTPUT_FILE" ]; then
-        chmod --reference="$OUTPUT_FILE" "$REPORT_TMP"
+        chmod --reference="$OUTPUT_FILE" "$REPORT_TMP" || return 1
     else
         local current_umask output_mode
         current_umask="$(umask)"
         printf -v output_mode '%03o' "$((0666 & ~(8#$current_umask)))"
-        chmod "$output_mode" "$REPORT_TMP"
+        chmod "$output_mode" "$REPORT_TMP" || return 1
     fi
-    mv -f -- "$REPORT_TMP" "$OUTPUT_FILE"
+    mv -fT -- "$REPORT_TMP" "$OUTPUT_FILE" || return 1
     REPORT_TMP=""
-    REPORT_FILE=""
 }
 
 main() {
@@ -1052,7 +1054,7 @@ main() {
     fi
 
     if [ "$PRINT_ALL" -eq 1 ]; then
-        write_full_report_file
+        write_full_report_file || die "Could not write report: $OUTPUT_FILE"
         echo
         print_header "FULL REPORT FILE"
         echo "Written: $OUTPUT_FILE"

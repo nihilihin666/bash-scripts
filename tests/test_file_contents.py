@@ -47,3 +47,33 @@ main "$1" combined.txt
                            self.input, expected=1)
         self.assertIn('filename, not a path', result.stderr)
         self.assertFalse((self.work / 'outside.txt').exists())
+
+    def test_output_must_not_follow_links(self):
+        outside = self.work / 'outside'
+        output = self.input / 'listing'
+        output.symlink_to(outside)
+        for exists in (False, True):
+            with self.subTest(exists=exists):
+                if exists:
+                    outside.write_text('keep')
+                self.bash('other/file-contents.sh', 'main "$1" listing', self.input, expected=1)
+                self.assertTrue(output.is_symlink())
+                self.assertEqual(outside.exists(), exists)
+                if exists:
+                    self.assertEqual(outside.read_text(), 'keep')
+
+    def test_partial_traversal_aborts_before_processing_or_publishing(self):
+        (self.input / 'First File.txt').write_text('data')
+        (self.input / 'listing').write_text('previous')
+        before = self.snapshot(self.input)
+        for script, code in (
+                ('randomise-filenames.sh', 'main "$1"'),
+                ('files-to-dash-case.sh', 'main "$1"'),
+                ('other/file-contents.sh', 'main "$1" listing'),
+                ('image.sh', 'INPUT_PATH=$1; process_file() { exit 98; }; process_input')):
+            with self.subTest(script=script):
+                self.bash(script, r'''
+find() { printf '%s\0' "$1/First File.txt"; return 7; }
+''' + code, self.input, expected=1)
+                self.assertEqual(self.snapshot(self.input), before)
+                self.assertFalse(list((self.home / 'bash-scripts-output').glob('*.map')))
