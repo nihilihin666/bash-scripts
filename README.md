@@ -388,6 +388,17 @@ through Omarchy's confirmation prompt. Accepting adds your user to the
 run `docker info` to verify access. To revoke access, use
 `omarchy remove security sudoless docker` and reboot.
 
+The dev script also offers game development tools. Answer Yes to choose
+standard Godot (GDScript), Vulkan diagnostics (`vulkan-tools`), and a single
+bundle of Blender, FFmpeg, Audacity, MangoHud, RenderDoc, Git LFS, and GIMP
+independently. Each prompt defaults to No. Setup skips prompts for installed
+groups and installs only missing packages. It checks `godot --version` and
+the other tools on PATH. It skips installs that would pull in GPU drivers.
+
+`vulkaninfo --summary` warnings include diagnostic output if Vulkan fails,
+no integrated or discrete GPU is detected, or a software renderer is listed.
+Hardware and software devices can coexist. These warnings do not fail setup.
+
 ## T3 Code launcher
 
 Run `./bash-scripts/t3code.sh --bg` to install if needed and launch T3 Code.
