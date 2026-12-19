@@ -597,6 +597,100 @@ esac
         result = self.bash(BASE, code, 0)
         self.assertEqual(result.stderr, '')
 
+    def mock_game_tools(self, installed=''):
+        self.packages(installed, additional_apps=False)
+        self.command('pacman', '''
+case "$1" in
+  -Qq)
+    [[ "$2" == -- ]] || exit 99
+    shift 2
+    for package in "$@"; do
+      grep -Fxq -- "$package" "$INSTALLED" || exit 1
+    done ;;
+  -Sp)
+    [[ "$2 $3 $4 $5" == "--needed --print-format %n %P --" ]] || exit 99
+    [[ "$6" != "${UNAVAILABLE:-}" ]] || exit 1
+    if [[ "$6" == "${NEEDS_DRIVER:-}" ]]; then echo "mesa opengl-driver"; fi
+    echo "$6" ;;
+  *) exit 99 ;;
+esac
+''')
+        for tool in ('blender', 'ffmpeg', 'audacity', 'mangohud', 'qrenderdoc', 'git-lfs', 'gimp'):
+            self.command(tool, 'exit 99')
+        self.command('godot', '''
+[[ "$*" == --version ]] || exit 99
+echo godot >> "$HOME/checks"
+exit "${GODOT_STATUS:-0}"
+''')
+        self.command('vulkaninfo', '''
+[[ "$*" == --summary ]] || exit 99
+echo vulkan >> "$HOME/checks"
+echo "$SUMMARY"
+exit "${VULKAN_STATUS:-0}"
+''')
+        self.env['SUMMARY'] = 'GPU0:\n  deviceType = PHYSICAL_DEVICE_TYPE_DISCRETE_GPU'
+
+    def test_game_tools_dry_run_and_declines(self):
+        self.mock_game_tools()
+        code = 'dry_run=$1; offer_game_tools'
+        plan = self.bash(DEV, code, 1, stdin='yes\n' * 4)
+        self.assertIn('[plan] Install godot', plan.stdout)
+        self.assertEqual(plan.stderr, '')
+        result = self.bash(DEV, code, 0, stdin='\ny\ny\ny\n')
+        self.assertEqual(result.stderr, 'Add game dev tools? [y/N] ')
+        self.assertFalse(self.install_log.exists())
+        self.assertFalse((self.home / 'checks').exists())
+        result = self.bash(DEV, code, 0, stdin='yes\nn\ny\nn\n')
+        self.assertEqual(result.stderr.count('[y/N]'), 4)
+        self.assertIn('Vulkan detected a physical GPU', result.stdout)
+        self.assertEqual(self.install_log.read_text(), 'pkg add vulkan-tools\n')
+
+    def test_game_tools_partial_group_and_rerun(self):
+        self.mock_game_tools('godot blender ffmpeg mangohud renderdoc git-lfs')
+        code = 'dry_run=0; offer_game_tools'
+        result = self.bash(DEV, code, stdin='y\nn\ny\n')
+        self.assertNotIn('Add Godot?', result.stderr)
+        self.assertEqual(result.stderr.count('[y/N]'), 3)
+        self.assertEqual(self.install_log.read_text(), 'pkg add audacity\npkg add gimp\n')
+        result = self.bash(DEV, code, stdin='y\ny\n')
+        self.assertNotIn('Add other', result.stderr)
+        self.install_log.unlink()
+        result = self.bash(DEV, code)
+        self.assertEqual(result.stderr, '')
+        self.assertIn('[found] gimp installed', result.stdout)
+        self.assertIn('[ready] godot', result.stdout)
+        self.assertIn('physical GPU', result.stdout)
+        self.assertFalse(self.install_log.exists())
+
+    def test_game_tools_failures_continue_without_driver_changes(self):
+        self.mock_game_tools('ffmpeg mangohud git-lfs')
+        self.env.update(GODOT_STATUS='1', UNAVAILABLE='audacity', NEEDS_DRIVER='renderdoc',
+                        FAIL_PACKAGE='blender')
+        result = self.bash(DEV, 'dry_run=0; offer_game_tools', stdin='y\n' * 4, expected=1)
+        self.assertIn('Could not run godot --version', result.stderr)
+        self.assertIn('Could not resolve audacity', result.stderr)
+        self.assertIn('Could not install blender', result.stderr)
+        self.assertIn('Skipping renderdoc', result.stderr)
+        self.assertIn('[ready] gimp', result.stdout)
+        self.assertEqual(self.install_log.read_text().splitlines(),
+                         ['pkg add godot', 'pkg add vulkan-tools', 'pkg add blender', 'pkg add gimp'])
+
+    def test_vulkan_diagnostics_are_warnings(self):
+        self.mock_game_tools()
+        gpu = 'GPU0:\n deviceType = PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU'
+        cpu = 'GPU1:\n deviceType = PHYSICAL_DEVICE_TYPE_CPU\n deviceName = llvmpipe'
+        for status, summary, warning in (
+                ('1', 'ICD unavailable', 'Vulkan unavailable'),
+                ('0', 'No devices', 'did not identify a physical GPU'),
+                ('0', cpu, 'software renderer'),
+                ('0', gpu + '\n' + cpu, 'software renderer')):
+            with self.subTest(summary=summary):
+                self.env.update(VULKAN_STATUS=status, SUMMARY=summary)
+                result = self.bash(DEV, 'check_vulkan')
+                self.assertIn(warning, result.stderr)
+                self.assertIn(summary, result.stderr)
+                self.assertEqual('[ready]' in result.stdout, gpu in summary)
+
     def test_dev_installs_jj_and_reports_identity_without_writing_it(self):
         self.command('shellcheck', '[[ "$*" == --version ]]')
         self.command('docker', '[[ "$*" == "compose version" ]]')
