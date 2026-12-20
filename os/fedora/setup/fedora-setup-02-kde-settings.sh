@@ -35,6 +35,9 @@ USE_HUNGARIAN_FORMATS=0
 USE_EMPTY_SESSION=0
 INSTALL_YAKUAKE=0
 YAKUAKE_STATUS="skipped by choice"
+ENABLE_AUTOMOUNT=0
+AUTOMOUNT_STATUS="unchanged by choice"
+AUTOMOUNT_PID=""
 COLOR_SCHEME="leave"
 BROWSER_DESKTOP_ID="leave"
 FIREFOX_DESKTOP_ID=""
@@ -79,6 +82,10 @@ Separately asks whether to disable top-left mouse activation (default No).
 Dragging windows to the top or sides is never changed by that option.
 Yakuake installation is optional (default No) and requires sudo only if missing.
 Yakuake is not launched, configured, or added to autostart.
+The final question enables Plasma drive automount at login and on connection,
+including unfamiliar devices (default Yes). No leaves it unchanged. No drive
+is needed. Requires python3, busctl and Plasma's device_automounter plugin.
+Changes have a separate automount/ backup. Log out and back in to activate.
 USAGE
 }
 
@@ -207,6 +214,11 @@ on_signal() {
   local status="$2"
   trap - ERR INT TERM
   warn "Interrupted by $signal."
+  if [[ -n "$AUTOMOUNT_PID" ]]; then
+    kill -s "$signal" "$AUTOMOUNT_PID" 2>/dev/null || true
+    wait "$AUTOMOUNT_PID" || true
+    warn "Check any pending automount changes in $BACKUP_DIR/automount/"
+  fi
   cleanup_runtime_temp
   rollback
   exit "$status"
@@ -277,6 +289,8 @@ Would:
   - ask before configuring 3 desktops, Windows+arrow shortcuts, and a Pager left of the System Tray
   - preserve this entire section when declined, including settings from previous runs
   - separately ask before disabling the top-left mouse hot corner, preserving window dragging
+  - finally ask about Plasma drive automount at login and on connection, including new USB devices (default Yes)
+  - if accepted, separately back up and verify needed preference and module autoload changes for next login
 
 Would not modify SDDM, X11, displays, power profiles, or services.
 System package changes are limited to the confirmed Yakuake installation and its dependencies.
@@ -379,12 +393,18 @@ acquire_lock() {
 ask_yes_no() {
   local prompt="$1"
   local default="${2:-N}"
+  local eof_policy="${3:-}"
   local reply
 
   while true; do
     if [[ "$default" == Y ]]; then
-      read -r -p "$prompt [Y/n]: " reply \
-        || die "input ended before setup choices were complete; no settings were changed."
+      if ! read -r -p "$prompt [Y/n]: " reply; then
+        # Older answer files end just before the new final question.
+        if [[ "$eof_policy" == skip-redirected-eof && ! -t 0 && -z "$reply" ]]; then
+          return 1
+        fi
+        die "input ended before setup choices were complete; no settings were changed."
+      fi
       reply="${reply:-Y}"
     else
       read -r -p "$prompt [y/N]: " reply \
@@ -395,7 +415,7 @@ ask_yes_no() {
     case "$reply" in
       Y|y) return 0 ;;
       N|n) return 1 ;;
-      *) echo "Enter y or n." ;;
+      *) echo "Enter y or n."; eof_policy="" ;;
     esac
   done
 }
@@ -551,6 +571,10 @@ collect_choices() {
   collect_window_settings_choice
   collect_hot_corner_choice
   collect_yakuake_choice
+  ENABLE_AUTOMOUNT=0
+  if ask_yes_no "Automatically mount drives at login and when connected, including new USB devices?" Y skip-redirected-eof; then
+    ENABLE_AUTOMOUNT=1
+  fi
 }
 
 collect_yakuake_choice() {
@@ -1496,6 +1520,407 @@ check_desktop_integrations() {
   fi
 }
 
+# Run separately from the desktop rollback. Waiting on a child lets the existing
+# signal trap forward even a signal sent to Bash alone and wait for recovery.
+configure_automount() {
+  local result_fd status=0
+  if ! command -v python3 >/dev/null 2>&1; then
+    AUTOMOUNT_STATUS="skipped: python3 unavailable"
+    warn "$AUTOMOUNT_STATUS"
+    return 0
+  fi
+  if ! exec {result_fd}< <(automount_helper); then
+    AUTOMOUNT_STATUS="skipped: could not start helper"
+    warn "$AUTOMOUNT_STATUS"
+    return 0
+  fi
+  AUTOMOUNT_PID=$!
+  wait "$AUTOMOUNT_PID" || status=$?
+  AUTOMOUNT_PID=""
+  if ! IFS= read -r AUTOMOUNT_STATUS <&"$result_fd"; then
+    AUTOMOUNT_STATUS="incomplete recovery: helper stopped unexpectedly"
+    (( status != 0 )) || status=1
+  fi
+  exec {result_fd}<&-
+  if (( status != 0 )); then
+    ADVISORIES+=("Check automount recovery in $BACKUP_DIR/automount/")
+  fi
+  return "$status"
+}
+
+automount_helper() {
+  exec python3 - "$CONFIG_HOME" "$BACKUP_DIR" <<'AUTOMOUNT_PY'
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import xml.etree.ElementTree as ET
+
+CONFIG, BACKUP = map(Path, sys.argv[1:])
+TARGET = CONFIG / "kded_device_automounterrc"
+# KDED 6 still uses kded5rc. Only the daemon may change its autoload setting.
+KDED = CONFIG / "kded5rc"
+ARCHIVE = BACKUP / "automount"
+KEYS = ("AutomountOnLogin", "AutomountOnPlugin", "AutomountUnknownDevices", "AutomountEnabled")
+AUTOLOAD = "device_automounter"
+SERVICE = "org.kde.kded6"
+BUS = ("busctl", "--user", "--auto-start=no", "--allow-interactive-authorization=no", "--timeout=10s")
+interrupted = 0
+
+
+def interrupt(number, frame):
+    # Finish the in-flight call and identify any atomic file replacement first.
+    global interrupted
+    interrupted = number
+
+
+def checkpoint():
+    if interrupted:
+        raise InterruptedError("interrupted by signal " + str(interrupted))
+
+
+def run(*args):
+    result = subprocess.run(args, capture_output=True, text=True, timeout=10)
+    if result.returncode:
+        reason = result.stderr.strip() or f"exit {result.returncode}"
+        raise RuntimeError(f"{args[0]}: {reason}")
+    return result.stdout
+
+
+def check_support():
+    for tool in ("rpm", "busctl", "kreadconfig6", "kwriteconfig6"):
+        if not shutil.which(tool):
+            raise RuntimeError(tool + " unavailable")
+    # Use Fedora's installed plasma-desktop file list, independent of libdir.
+    plugins = (Path(p) for p in run("rpm", "-ql", "plasma-desktop").splitlines()
+               if p.endswith("/qt6/plugins/kf6/kded/device_automounter.so"))
+    if not any(p.is_absolute() and p.is_file() and os.access(p, os.R_OK) for p in plugins):
+        raise RuntimeError("Plasma device_automounter plugin unavailable")
+    xml = ET.fromstring(run(*BUS, "--xml-interface", "introspect", SERVICE, "/kded"))
+    for name, signature in (("loadedModules", ("", "as")), ("isModuleAutoloaded", ("s", "b")),
+                            ("setModuleAutoloading", ("sb", ""))):
+        args = xml.findall(f"./interface[@name='{SERVICE}']/method[@name='{name}']/arg")
+        actual = tuple("".join(a.attrib["type"] for a in args if a.get("direction", "in") == d)
+                       for d in ("in", "out"))
+        if actual != signature:
+            raise RuntimeError("missing or incompatible KDED method " + name)
+
+
+def call(method, *args):
+    output = run(*BUS, "--json=short", "call", SERVICE, "/kded", SERVICE, method, *args)
+    if method == "setModuleAutoloading" and not output.strip():
+        return
+    try:
+        reply = json.loads(output)
+        if not isinstance(reply["data"], list):
+            raise TypeError("expected an array of arguments")
+        value, = reply["data"]
+    except (ValueError, KeyError, TypeError) as exc:
+        raise RuntimeError("malformed KDED reply for " + method) from exc
+    if method == "isModuleAutoloaded" and reply.get("type") == "b" and type(value) is bool:
+        return value
+    if (method == "loadedModules" and reply.get("type") == "as" and isinstance(value, list)
+            and all(isinstance(item, str) for item in value)):
+        return value
+    raise RuntimeError("malformed KDED reply for " + method)
+
+
+def autoload():
+    return call("isModuleAutoloaded", "s", AUTOLOAD)
+
+
+def directory(path):
+    if not path.is_absolute() or ".." in path.parts:
+        raise RuntimeError(f"unsafe directory path {path}")
+    private = False
+    for parent in (*reversed(path.parents), path):
+        info = parent.lstat()
+        # A private home can contain 0775 directories created with umask 002.
+        # Above it, only sticky shared ancestors such as /tmp are safe.
+        shared = info.st_mode & (0o002 if private else 0o022)
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid not in (0, os.getuid())
+                or (shared and (parent == path or not info.st_mode & stat.S_ISVTX))):
+            raise RuntimeError(f"unsafe directory {parent}")
+        if info.st_uid == os.getuid() and not info.st_mode & 0o011:
+            private = True
+    if info.st_uid != os.getuid() or not os.access(path, os.W_OK | os.X_OK):
+        raise RuntimeError(f"not an owned writable directory: {path}")
+    return info.st_dev, info.st_ino
+
+
+def read_file(path, local=True):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None, b""
+    if not stat.S_ISREG(info.st_mode) or (local and (
+            info.st_nlink != 1 or info.st_uid != os.getuid() or not os.access(path, os.W_OK))):
+        raise RuntimeError(f"unsafe or unwritable configuration: {path}")
+    with open(path, "rb", opener=lambda p, flags: os.open(p, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as src:
+        if not os.path.samestat(info, os.fstat(src.fileno())):
+            raise RuntimeError(f"file changed: {path}")
+        data = src.read()
+    return (info.st_dev, info.st_ino), data
+
+
+def boolean(value):
+    if value.lower() in ("true", "yes", "on", "1"):
+        return True
+    if value.lower() in ("false", "no", "off", "0"):
+        return False
+    raise ValueError(f"ambiguous boolean {value!r}")
+
+
+def entry(data, key, group="General"):
+    # KConfig reads merge layers. Retain the exact local spelling separately,
+    # refusing immutable, deleted, localized or duplicate target entries.
+    inside = False
+    value = None
+    for line in data.decode().splitlines():
+        line = line.strip()
+        if line.startswith("["):
+            inside = line == f"[{group}]"
+            if line == "[$i]" or line.startswith(f"[{group}][$i]"):
+                raise RuntimeError(f"immutable group for {key}")
+        elif inside:
+            name, sep, raw = line.partition("=")
+            name = name.strip()
+            if name.split("[")[0] == key:
+                if not sep or name != key or value is not None:
+                    raise RuntimeError(f"immutable or ambiguous entry for {key}")
+                value = raw.strip()
+                boolean(value)
+    return value
+
+
+def read_key(file, key):
+    value = run("kreadconfig6", "--file", str(file), "--group", "General",
+                "--key", key, "--default", "__missing__").removesuffix("\n")
+    return None if value == "__missing__" else value
+
+
+def effective(key):
+    # Named KConfig files cascade through XDG_CONFIG_DIRS. kreadconfig6
+    # excludes global defaults when given --file. Plasma defaults to false.
+    value = read_key(TARGET.name, key)
+    if value is None:
+        value = read_key("kdeglobals", key)
+    return False if value is None else boolean(value)
+
+
+def check_policy(keys=(*KEYS, AUTOLOAD)):
+    roots = (os.environ.get("XDG_CONFIG_DIRS") or "/etc/xdg").split(":")
+    for root in [CONFIG, *(Path(p) for p in roots if p)]:
+        if not root.is_absolute():
+            raise RuntimeError(f"ambiguous configuration directory {root}")
+        defaults = read_file(root / "kdeglobals", local=False)[1]
+        data = read_file(root / TARGET.name, local=False)[1]
+        for key in keys:
+            if key == AUTOLOAD:
+                entry(read_file(root / KDED.name, local=False)[1], "autoload", "Module-" + AUTOLOAD)
+            else:
+                entry(defaults, key)
+                entry(data, key)
+
+
+def save(name, data):
+    path = ARCHIVE / name
+    with path.open("xb") as stream:
+        stream.write(data)
+        stream.flush()
+        os.fsync(stream.fileno())
+    if read_file(path)[1] != data:
+        raise RuntimeError(f"backup verification failed: {path}")
+
+
+class Automount:
+    def __init__(self):
+        self.parent = directory(CONFIG)
+        self.identity, self.original = read_file(TARGET)
+        self.existed = self.identity is not None
+        self.daemon_id, _ = read_file(KDED)
+        check_policy()
+        self.local = {key: entry(self.original, key) for key in KEYS}
+        self.before = {key: effective(key) for key in KEYS}
+        for key, value in self.local.items():
+            if read_key(TARGET, key) != value:
+                raise RuntimeError("ambiguous local representation for " + key)
+            if value is not None and boolean(value) != self.before[key]:
+                raise RuntimeError("conflicting policy for " + key)
+        self.before[AUTOLOAD] = autoload()
+        self.loaded = AUTOLOAD in call("loadedModules")
+        if self.checked(TARGET) != self.original:
+            raise RuntimeError("configuration changed during preflight")
+        self.changes = [key for key, enabled in self.before.items() if not enabled]
+        self.pending = []
+
+    def backup(self):
+        directory(BACKUP)
+        ARCHIVE.mkdir(mode=0o700)
+        directory(ARCHIVE)
+        if self.existed:
+            save(TARGET.name, self.original)
+        metadata = dict(file=str(TARGET), existed=self.existed, local=self.local,
+                        effective=self.before, loaded=self.loaded, enable=self.changes)
+        save("before.json", (json.dumps(metadata, indent=2) + "\n").encode())
+        self.journal = (ARCHIVE / "changes.log").open("x")
+        self.record("ready", *self.changes)
+        if read_file(ARCHIVE / "changes.log")[1] != ("ready " + " ".join(self.changes) + "\n").encode():
+            raise RuntimeError("could not verify recovery journal")
+        for path in (ARCHIVE, BACKUP):
+            fd = os.open(path, os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+
+    def record(self, state, *keys):
+        print(state, *keys, file=self.journal, flush=True)
+        os.fsync(self.journal.fileno())
+
+    def checked(self, path):
+        if directory(CONFIG) != self.parent:
+            raise RuntimeError("configuration directory replaced")
+        identity, data = read_file(path)
+        if identity != (self.identity if path == TARGET else self.daemon_id):
+            raise RuntimeError(f"configuration replaced: {path}")
+        return data
+
+    def state(self, key):
+        if key == AUTOLOAD:
+            self.checked(KDED)
+            result = autoload()
+            self.checked(KDED)
+            return result
+        data = self.checked(TARGET)
+        value = entry(data, key), effective(key)
+        if self.checked(TARGET) != data:
+            raise RuntimeError("configuration changed while reading " + key)
+        return value
+
+    def prior(self, key):
+        return self.before[key] if key == AUTOLOAD else (self.local[key], self.before[key])
+
+    def desired(self, key):
+        if key == AUTOLOAD:
+            return True
+        return ("true", True) if key in self.changes else self.prior(key)
+
+    def write(self, key, restore=False):
+        if key == AUTOLOAD:
+            self.checked(KDED)
+            try:
+                call("setModuleAutoloading", "sb", AUTOLOAD, "false" if restore else "true")
+            finally:
+                self.daemon_id = read_file(KDED)[0]
+            return
+        old = self.local[key]
+        # Absolute --delete removes just the local entry. A cascaded delete
+        # can leave a [$d] marker suppressing an inherited value.
+        delete = restore and old is None
+        args = ["--delete"] if delete else ["--", old if restore else "true"]
+        if delete:
+            check_policy((key,))
+        if entry(self.checked(TARGET), key) != ("true" if restore else old):
+            raise RuntimeError("concurrent change to " + key)
+        try:
+            run("kwriteconfig6", "--file", str(TARGET) if delete else TARGET.name,
+                "--group", "General", "--key", key, *args)
+        finally:
+            # KConfig commits by rename, even if a subsequent step fails.
+            identity, data = read_file(TARGET)
+            expected = old if restore else "true"
+            if identity != self.identity and (identity is None or entry(data, key) != expected):
+                raise RuntimeError(f"unexpected replacement of {TARGET}")
+            self.identity = identity
+
+    def apply(self):
+        if self.checked(TARGET) != self.original or self.state(AUTOLOAD) != self.before[AUTOLOAD]:
+            raise RuntimeError("automount state changed during backup")
+        for key in self.changes:
+            if self.state(key) != self.prior(key):
+                raise RuntimeError("concurrent change to " + key)
+            checkpoint()
+            self.record("pending", key)
+            self.pending.append(key)
+            checkpoint()
+            self.write(key)
+            checkpoint()
+            if self.state(key) != self.desired(key):
+                raise RuntimeError("could not verify " + key)
+            self.record("verified", key)
+        for key in (*KEYS, AUTOLOAD):
+            if self.state(key) != self.desired(key):
+                raise RuntimeError("final verification failed for " + key)
+        checkpoint()
+        self.record("complete")
+
+    def restore(self):
+        failures = []
+        for key in reversed(self.pending):
+            try:
+                current = self.state(key)
+                if current != self.prior(key):
+                    if current != self.desired(key):
+                        raise RuntimeError("conflicting edit, left untouched")
+                    try:
+                        self.write(key, restore=True)
+                    except Exception as exc:
+                        # A setter can time out after the daemon committed it.
+                        print(f"[WARN] Rechecking {key} after recovery error: {exc}", file=sys.stderr)
+                    if self.state(key) != self.prior(key):
+                        raise RuntimeError("could not verify previous value")
+                self.record("recovered", key)
+            except Exception as exc:
+                failures.append(f"{key}: {exc}")
+        if not self.existed and self.identity is not None and any(k in KEYS for k in self.pending):
+            try:
+                if not self.checked(TARGET):
+                    TARGET.unlink()
+                    self.identity = None
+            except Exception as exc:
+                failures.append(f"{TARGET}: {exc}")
+        return failures
+
+
+def main():
+    os.umask(0o077)
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, interrupt)
+    operation = None
+    try:
+        check_support()
+        operation = Automount()
+        checkpoint()
+        if not operation.changes:
+            print("already configured")
+            return 0
+        operation.backup()
+        operation.apply()
+        print("configured for next login")
+        return 0
+    except Exception as exc:
+        print(f"[WARN] Drive automount: {exc}", file=sys.stderr)
+        if operation is None or not operation.pending:
+            print("skipped: " + " ".join(str(exc).splitlines())[:300])
+            return 128 + interrupted if interrupted else 0
+        failures = operation.restore()
+        result = "incomplete recovery" if failures else "failed, prior state restored"
+        print(f"[WARN] Automount {result}. Backup: {ARCHIVE}", file=sys.stderr)
+        for error in failures:
+            print("[WARN] " + error, file=sys.stderr)
+        print(result)
+        return 128 + interrupted if interrupted else int(bool(failures))
+
+
+sys.exit(main())
+AUTOMOUNT_PY
+}
+
 print_summary() {
   local layouts default_layout item
 
@@ -1527,6 +1952,7 @@ KDE settings setup finished.
   Window/desktop profile: $WINDOW_SETTINGS_STATUS
   Top-left hot corner:    $HOT_CORNER_STATUS
   Yakuake:                $YAKUAKE_STATUS
+  Drive automount:        $AUTOMOUNT_STATUS
   Backup:                 $BACKUP_DIR
 SUMMARY
 
@@ -1572,12 +1998,19 @@ main() {
   configure_default_browser
   check_desktop_integrations
   configure_hot_corner
-  # Last mutation: this transaction owns recovery of live desktop settings.
+  # Last mutation of the desktop transaction, which owns live desktop recovery.
   configure_window_settings
 
   ROLLBACK_ARMED=0
   HOT_CORNER_ARMED=0
+  local automount_result=0
+  if [[ "$ENABLE_AUTOMOUNT" == 1 ]]; then
+    configure_automount || automount_result=$?
+  fi
   print_summary
+  if (( automount_result != 0 )); then
+    exit "$automount_result"
+  fi
 }
 
 if [[ "${BASH_SOURCE[0]:-$0}" == "$0" ]]; then

@@ -59,7 +59,7 @@ Fedora-specific scripts:
 | --- | --- | --- |
 | [os/fedora/fedora-update-all.sh](os/fedora/fedora-update-all.sh) | Update dnf packages, available Flatpak/Snap installations, and firmware through fwupdmgr. | Root for real updates. Requires at least 10% and 10 GB (10 billion bytes) available on `/`. If either minimum is missed, free space on `/` and rerun. Supports `--dry-run`. Use `--skip-reboot-check` to omit package and firmware restart checks. Some firmware updates require a full shutdown and power-on. The script never restarts the computer automatically. |
 | [os/fedora/setup/fedora-setup-01-base.sh](os/fedora/setup/fedora-setup-01-base.sh) | Install base packages, third-party repositories, applications, and shell tools. | Run through sudo from your normal account. Modifies system configuration and the invoking user's environment. Supports `--dry-run`. |
-| [os/fedora/setup/fedora-setup-02-kde-settings.sh](os/fedora/setup/fedora-setup-02-kde-settings.sh) | Configure Fedora KDE Plasma 6 Wayland preferences, with optional window/panel settings and Yakuake installation. | Logged-in desktop user, without sudo. Optional Yakuake installation uses sudo. Supports `--dry-run`. |
+| [os/fedora/setup/fedora-setup-02-kde-settings.sh](os/fedora/setup/fedora-setup-02-kde-settings.sh) | Configure Fedora KDE Plasma 6 Wayland preferences, including optional drive automount, window/panel settings and Yakuake installation. | Logged-in desktop user, without sudo. Optional Yakuake installation uses sudo. Supports `--dry-run`. |
 | [os/fedora/setup/fedora-setup-02-xfce-settings.sh](os/fedora/setup/fedora-setup-02-xfce-settings.sh) | Configure XFCE preferences, both-Alt keyboard layout switching on X11, and optional panel/background settings. | Logged-in desktop user with sudo available for system changes. Supports `--dry-run`; some keyboard behavior is X11-specific. |
 | [os/fedora/setup/fedora-setup-03-dev.sh](os/fedora/setup/fedora-setup-03-dev.sh) | Install Docker, Jujutsu (jj), and development tools, with optional language and GUI tools. | Run through sudo from your normal account. Changes packages, repositories, and development configuration. Supports `--dry-run`. |
 
@@ -256,6 +256,75 @@ unofficial `aldantanneo/jj-vcs` COPR repository recommended by the
 Package installations receive updates through DNF. Installation failures stop
 setup; rerun after resolving the reported package or repository error.
 The script does not configure your JJ identity or initialize existing projects.
+
+### Automatic drive mounting on Fedora KDE
+
+From the repository root, preview the plan, then run setup as the intended
+user in their Plasma 6 Wayland session. The drive can be switched off throughout.
+
+```bash
+bash os/fedora/setup/fedora-setup-02-kde-settings.sh --dry-run
+bash os/fedora/setup/fedora-setup-02-kde-settings.sh
+```
+
+The last question on every normal run is
+
+> Automatically mount drives at login and when connected, including new USB devices? [Y/n]
+
+**Enter or Yes** enables Plasma's automounter for this user. **No** leaves all
+automount settings untouched, including previously enabled ones. Older redirected
+answers that end before this question also leave them untouched. Rerunning with
+Yes repairs only missing or disabled automount settings. The rest of setup still
+reapplies keyboard layouts, Num Lock, screen locking and resume protection, plus
+the other preferences you choose. Review those answers on every run.
+
+Log out and back in once. Plasma should then mount eligible volumes that are
+already on at sign-in or powered on later, including previously unseen USB media.
+KDE decides eligibility and keeps per-device overrides. Other accessible volumes,
+including some internal partitions, may also mount. There is no guaranteed
+mount path, pre-login access, automatic unlocking, write access or repair of
+unhealthy filesystems. Connect only media you trust.
+
+Setup uses `kreadconfig6`, `kwriteconfig6`, Python 3, `rpm`, `busctl` and the
+`device_automounter` plugin from Fedora's `plasma-desktop`. It checks four
+`[General]` preferences and KDED's autoload setting after desktop setup succeeds.
+It never starts or restarts the module. An already running module may reread
+settings when a drive appears. The summary verifies configuration only.
+Missing support or unsafe files cause a warning. A failed automount change
+leaves the completed desktop setup in place.
+
+#### Recovering automount preferences
+
+For changes, look under the printed backup directory in `automount/`, normally
+`~/.local/state/fedora-setup/kde-backups/<timestamp>-<pid>/automount/` under
+the user's XDG state directory. Keep this directory private. It contains
+`before.json`, `changes.log` and a snapshot of `kded_device_automounterrc` if
+the file existed. Setup attempts targeted recovery on failure, INT or TERM.
+Incomplete recovery returns a nonzero exit status. Power loss or SIGKILL can
+leave pending changes.
+
+1. In the same user session, compare the log and `before.json` with the current
+   settings. A `pending` request may have succeeded even without a `verified`
+   line. Skip recovered changes and preserve later edits. Never copy the
+   snapshot over the live file, which may contain newer device history.
+2. If the log shows a pending `device_automounter` change, check with
+   `busctl --user --timeout=10s call org.kde.kded6 /kded org.kde.kded6 isModuleAutoloaded s device_automounter`.
+   If setup enabled it and `effective.device_automounter` was false, restore with
+   `busctl --user --timeout=10s call org.kde.kded6 /kded org.kde.kded6 setModuleAutoloading sb device_automounter false`
+   and repeat the check.
+3. Review only pending keys in reverse order. Set
+   `file="${XDG_CONFIG_HOME:-$HOME/.config}/kded_device_automounterrc"` and set
+   `key` to the exact logged name, for example `key=AutomountEnabled`.
+   Inspect `[General]` in that file. If the local value is still the `true`
+   written by setup, restore its previous spelling from `local` in the JSON
+   with `kwriteconfig6 --file kded_device_automounterrc --group General --key "$key" -- false`
+   (replace `false` with the recorded value). For `null`, remove only that
+   local key with `kwriteconfig6 --file "$file" --group General --key "$key" --delete`
+   to resume inheritance. Leave unrelated entries and device groups alone.
+4. Recheck the local entries and effective values with
+   `kreadconfig6 --file kded_device_automounterrc --group General --key "$key" --default false`.
+   Stop if ownership, policy or conflicting edits make the result uncertain.
+   Log out and back in after recovery.
 
 ## Omarchy updates
 
