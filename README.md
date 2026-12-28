@@ -70,6 +70,7 @@ Omarchy-specific scripts:
 | [os/omarchy/omarchy-update-all.sh](os/omarchy/omarchy-update-all.sh) | Run Omarchy's system update, then offer firmware updates. | Normal user. Omarchy handles sudo. Supports `--dry-run`. |
 | [os/omarchy/setup/omarchy-setup-01-base.sh](os/omarchy/setup/omarchy-setup-01-base.sh) | Add missing KeePassXC and browsers, offer Restic, set the screensaver to 30 minutes idle and lock to 40 minutes idle, and offer a Plymouth disk-unlock keypad fix. | Normal user with Python 3. Package operations and the optional Limine boot-image rebuild may require sudo. Supports `--dry-run`. |
 | [os/omarchy/setup/omarchy-setup-02-dev.sh](os/omarchy/setup/omarchy-setup-02-dev.sh) | Add missing Jujutsu, ShellCheck, and VS Code, check Jujutsu identity, and report existing Omarchy development tools. | Normal user. Omarchy handles package installation privileges. Supports `--dry-run`. |
+| [os/omarchy/setup/omarchy-setup-02-dev-railway.sh](os/omarchy/setup/omarchy-setup-02-dev-railway.sh) | Install the Railway cloud CLI and its Codex skill, then print sign-in and project linking instructions. | Normal user. Network needed for installation. Supports `--dry-run` and `--next-steps`. |
 
 ## Common examples
 
@@ -473,6 +474,44 @@ the other tools on PATH. It skips installs that would pull in GPU drivers.
 `vulkaninfo --summary` warnings include diagnostic output if Vulkan fails,
 no integrated or discrete GPU is detected, or a software renderer is listed.
 Hardware and software devices can coexist. These warnings do not fail setup.
+
+### Optional Railway setup
+
+Run this independently of the dev script as your normal Omarchy user.
+
+```bash
+./os/omarchy/setup/omarchy-setup-02-dev-railway.sh --dry-run
+./os/omarchy/setup/omarchy-setup-02-dev-railway.sh
+```
+
+To print the follow-up instructions at any time without checking or installing anything, run
+`./os/omarchy/setup/omarchy-setup-02-dev-railway.sh --next-steps`.
+
+The preview runs without downloads, changes or invoking Railway. Setup reuses
+a compatible CLI or runs the [official installer](https://railway.com/install.sh)
+with curl and tar. It defaults to `~/.railway/bin`, respects `RAILWAY_BIN_DIR`
+and `RAILWAY_HOME`, and may update your shell startup file for PATH. Avoid
+`pacman -S railway` on Arch Linux. That package is a train timetable app.
+If another executable conflicts, fix PATH first. If the CLI lacks skills
+support, update it through its original installer and rerun setup.
+
+Setup runs `railway skills install --agent codex` if needed and checks
+`~/.codex/skills/use-railway/SKILL.md`. If this fails, inspect the skill
+directory for local changes and rerun setup. Restart Codex and check for
+`use-railway` in the skills list.
+
+Open a new terminal and run `railway --version`. Sign in with `railway login`
+or use `railway login --browserless` without a browser. Check your account
+with `railway whoami` and accessible projects with `railway list`.
+
+To link an existing project, run `railway link` from its directory. Choose
+the workspace, project and environment. At `? Select a service (optional) <esc to skip>`,
+**press Esc to skip (preferred)**. Run `railway status` to verify the link.
+
+For optional SSH access, `--next-steps` shows how to register your public key.
+If Railway reports `Key not found`, retry without `--key` and its path, keeping
+the same `--name`. Run `railway ssh keys list` and check for the name you
+chose. Setup only prints these commands.
 
 ## T3 Code launcher
 
