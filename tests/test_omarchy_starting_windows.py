@@ -137,3 +137,48 @@ mv "$CLIENTS.new" "$CLIENTS"
                        text=True, timeout=10, check=True)
         self.assertCountEqual(launches.read_text().splitlines(), ['brave', 'kitty'])
         self.assertEqual(moves.read_text(), original_moves + '4 0x9\n')
+
+    def test_waits_for_browser_and_rechecks_late_windows(self):
+        self.bash(BASE, 'dry_run=0; offer_starting_windows', stdin='y\n')
+        self.env['TRACE'] = str(self.work / 'trace')
+        self.command('omarchy-cmd-default-browser', 'echo helium.desktop')
+        self.command('helium-browser', 'echo browser >> "$TRACE"; echo diagnostic >&2')
+        self.command('omarchy-launch-webapp', 'echo web >> "$TRACE"')
+        self.command('notify-send', 'exit 1')
+        self.command('hyprctl', r'''
+if [[ $1 == eval ]]; then
+  echo "move $2" >> "$TRACE"
+  echo ok
+  exit
+fi
+echo poll >> "$TRACE"
+n=$(grep -c ^poll "$TRACE")
+printf '[{"address":"0xa","class":"kitty","workspace":{"id":4}},
+{"address":"0xb","class":"brave","workspace":{"id":9}},
+{"address":"0xc","class":"keepassxc","workspace":{"id":10}},
+{"address":"0xd","class":"t3code","workspace":{"id":3}}'
+if (( n >= 3 )); then
+  if (( n == 3 )); then echo mapped >> "$TRACE"; fi
+  printf ',{"address":"0x1","class":"helium","workspace":{"id":1}}'
+fi
+if (( n >= 5 )); then
+  printf ',{"address":"0x2","class":"chrome-chatgpt.com__-Default","workspace":{"id":2}}'
+fi
+if (( n >= 7 )); then
+  printf ',{"address":"0x3","class":"helium","workspace":{"id":%d}}' "$((n < 9 ? 5 : 1))"
+fi
+echo ']'
+''')
+        result = subprocess.run([self.launcher], env=self.env, capture_output=True,
+                                text=True, timeout=10, check=True)
+        self.assertEqual(result.stderr, '')
+        trace = (self.work / 'trace').read_text().splitlines()
+        self.assertEqual([line for line in trace if line in ('browser', 'mapped', 'web')],
+                         ['browser', 'mapped', 'web'])
+        moves = [line for line in trace if line.startswith('move ')]
+        self.assertEqual(len(moves), 2)
+        for move in moves:
+            self.assertIn('address:0x3', move)
+            self.assertIn('workspace = "1"', move)
+        log = Path(self.env['XDG_RUNTIME_DIR']) / 'omarchy-starting-windows.log'
+        self.assertIn('diagnostic', log.read_text())

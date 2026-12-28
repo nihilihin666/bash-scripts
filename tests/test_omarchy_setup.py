@@ -94,6 +94,23 @@ main "$@"
             names += ' gimp krita kdenlive geany qbittorrent signal-desktop smartmontools mc'
         self.installed.write_text(''.join(f'{name}\n' for name in names.split()))
 
+    def test_bash_history_preserves_options_and_skips_leading_spaces(self):
+        rc = self.home / '.bashrc'
+        setup = 'dry_run=$1; configure_bash_history'
+        self.bash(BASE, setup, '1')
+        self.assertFalse(rc.exists())
+        rc.write_text('# custom settings')
+        self.bash(BASE, setup, '0')
+        installed = rc.read_text()
+        self.assertTrue(installed.startswith('# custom settings\n'))
+        self.bash(BASE, setup, '0')
+        self.assertEqual(rc.read_text(), installed)
+        for before, after in [('', 'ignorespace'), ('ignoreboth', 'ignoreboth'),
+                              ('erasedups', 'erasedups:ignorespace'),
+                              ('ignorespace:erasedups', 'ignorespace:erasedups')]:
+            result = self.bash(BASE, 'HISTCONTROL=$1; source ~/.bashrc; echo "$HISTCONTROL"', before)
+            self.assertEqual(result.stdout.strip(), after)
+
     def test_keyboard_options_dry_run_rollback_and_rerun(self):
         config = Path(self.env['XDG_CONFIG_HOME']) / 'hypr/input.lua'
         config.parent.mkdir(parents=True)

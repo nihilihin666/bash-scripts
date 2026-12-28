@@ -16,9 +16,11 @@ Offer Gwenview and an option to make it the default for common images.
 Install Geany if missing, and offer qBittorrent and Signal Desktop.
 Install smartmontools for drive-health diagnostics if missing.
 Install Midnight Commander (mc) if missing.
+Exclude commands starting with a space from Bash history via ~/.bashrc.
 Disable Caps Lock in Hyprland and retain both-Alts layout switching.
 Enable click-to-focus in Hyprland.
 Offer to replace Super+W with a workspace launcher (default No).
+It waits for Helium before opening ChatGPT and rechecks window placement.
 It places Kitty on workspace 4 and leaves the Super+Backtick console alone.
 Optionally configure the keypad at Plymouth disk unlock. Run as your normal user.
 
@@ -855,6 +857,21 @@ offer_plymouth_keypad() {
   fi
 }
 
+configure_bash_history() {
+  local rc="$HOME/.bashrc"
+  # Expand history options only when Bash reads the startup file.
+  # shellcheck disable=SC2016
+  local rule='case ":${HISTCONTROL-}:" in *:ignorespace:*|*:ignoreboth:*) ;; *) HISTCONTROL="${HISTCONTROL:+$HISTCONTROL:}ignorespace" ;; esac'
+  if [[ -f "$rc" ]] && grep -Fxq -- "$rule" "$rc"; then
+    return 0
+  fi
+  if (( dry_run )); then
+    printf '[plan] Exclude leading-space commands from Bash history in %s.\n' "$rc"
+    return 0
+  fi
+  printf '\n# Skip leading-space commands without replacing other history options.\n%s\n' "$rule" >> "$rc" || return 1
+}
+
 starting_window_apps() {
   # Workspace, label, case-insensitive class matcher, executable and arguments.
   # Specific web apps must precede their browsers.
@@ -984,26 +1001,60 @@ run_starting_windows() {
     fi
   fi
 
+  # Keep the web app first for class matching, but start its browser first.
+  local -A attempts=()
+  local browser_id='' web_id='' quiet=0 deadline=$((SECONDS + 20))
+  local log="$lock_dir/omarchy-starting-windows.log"
+  (umask 077; : > "$log") || log=/dev/null
   for id in "${app_order[@]}"; do
     [[ -z "${present[$id]:-}" ]] || continue
+    case ${commands[$id]} in
+      omarchy-launch-webapp\|*) web_id=$id; continue ;;
+      helium-browser) browser_id=$id ;;
+    esac
     IFS='|' read -ra launch <<< "${commands[$id]}"
     starting_window_command || continue
-    "${launch[@]}" {lock}>&- </dev/null >/dev/null 2>&1 &
+    "${launch[@]}" {lock}>&- </dev/null >/dev/null 2>>"$log" &
     starting_pids[$id]=$!
   done
 
-  # Hold the lock while waiting for new windows so repeated presses cannot
-  # launch a second instance during normal startup.
-  local deadline=$((SECONDS + 20))
-  while (( ${#starting_pids[@]} && SECONDS < deadline )); do
+  # Wait for a mapped browser window, even if its launcher already exited.
+  # Allow the web app its own timeout if the browser fails to appear.
+  while (( quiet < 6 )); do
+    if [[ -n "$web_id" && ( -z "${starting_pids[${browser_id:-none}]+x}" || $SECONDS -ge $deadline ) ]]; then
+      if [[ -n "$browser_id" && -n "${starting_pids[$browser_id]+x}" ]]; then
+        starting_window_notice "No window appeared for ${labels[$browser_id]}."
+        unset 'starting_pids[$browser_id]'
+      fi
+      IFS='|' read -ra launch <<< "${commands[$web_id]}"
+      if [[ -z "${present[$web_id]:-}" ]] && starting_window_command; then
+        "${launch[@]}" {lock}>&- </dev/null >/dev/null 2>>"$log" &
+        starting_pids[$web_id]=$!
+        deadline=$((SECONDS + 20))
+      fi
+      web_id=''
+    fi
+    (( SECONDS < deadline )) || break
     if clients=$(starting_window_clients); then
+      ((quiet += 1))
       while IFS='|' read -r address workspace class initial; do
         [[ -n "$address" ]] || continue
         destination=$(starting_window_destination "$class" "$initial")
-        [[ -n "$destination" && -n "${starting_pids[$destination]+x}" ]] || continue
-        [[ "$workspace" == "$destination" ]] || starting_window_move "$destination" "$address"
+        [[ -n "$destination" ]] || continue
+        if [[ "$workspace" != "$destination" ]]; then
+          if (( ${attempts[$address]:-0} < 3 )); then
+            starting_window_move "$destination" "$address"
+            attempts[$address]=$(( ${attempts[$address]:-0} + 1 ))
+          elif (( attempts[$address] == 3 )); then
+            starting_window_notice "Could not verify ${labels[$destination]} on workspace $destination."
+            attempts[$address]=4
+          fi
+          if (( attempts[$address] <= 3 )); then quiet=0; fi
+        fi
         present[$destination]=1
       done <<< "$clients"
+    else
+      quiet=0
     fi
     for id in "${!starting_pids[@]}"; do
       pid=${starting_pids[$id]}
@@ -1019,7 +1070,8 @@ run_starting_windows() {
         unset 'starting_pids[$id]'
       fi
     done
-    (( ${#starting_pids[@]} == 0 )) || sleep 0.25
+    if (( ${#starting_pids[@]} )) || [[ -n "$web_id" ]]; then quiet=0; fi
+    (( quiet >= 6 )) || sleep 0.25
   done
   for id in "${!starting_pids[@]}"; do
     starting_window_notice "No window appeared for ${labels[$id]}."
@@ -1169,6 +1221,7 @@ main() {
   else
     failed=1
   fi
+  configure_bash_history || failed=1
   configure_keyboard_options || failed=1
   offer_starting_windows || failed=1
   configure_idle_timers || failed=1
