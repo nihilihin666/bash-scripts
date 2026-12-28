@@ -357,7 +357,13 @@ It also offers Gwenview, with a
 separate prompt to make it the default for JPEG, PNG, WebP, and GIF. You can
 change those defaults again through your file manager's Open With menu.
 
+The base script adds a fallback to `~/.bashrc` so new Bash sessions skip commands
+that start with a space when saving history. Other `HISTCONTROL` options are preserved.
+
 The base script offers an optional **Super+W** starting-windows launcher.
+It waits for Helium before launching ChatGPT, then rechecks workspace placement
+for late windows. Application stderr goes to `$XDG_RUNTIME_DIR/omarchy-starting-windows.log`
+until the next run (fallback directory `${XDG_STATE_HOME:-$HOME/.local/state}`).
 It opens or moves Kitty to workspace 4 and leaves the **Super+Backtick**
 console available for Codex. It reuses open app windows and collects other
 windows on the first free unassigned workspace. **Super+Q** remains the
