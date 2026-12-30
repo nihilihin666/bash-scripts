@@ -3,11 +3,16 @@
 All update commands and system preconditions are mocked; no real updates run.
 """
 
+import datetime
+import hashlib
 import json
+import shutil
+import time
 import os
 from pathlib import Path
 import subprocess
 import shlex
+import sys
 import tempfile
 import unittest
 
@@ -113,13 +118,23 @@ snap() {
 '''
 
 
+def isolated_env(home):
+    tools = home / "bin"
+    tools.mkdir()
+    for name in ("awk", "bash", "cat", "cut", "env", "flock", "grep", "mkdir", "python3", "realpath",
+                 "sleep", "stat", "timeout"):
+        (tools / name).symlink_to(shutil.which(name))
+    return dict(HOME=str(home), PATH=str(tools), LC_ALL="C.UTF-8",
+                XDG_RUNTIME_DIR=str(home), XDG_DATA_HOME=str(home / "data"),
+                XDG_CONFIG_HOME=str(home / "config"), XDG_CACHE_HOME=str(home / "cache"))
+
+
 class FedoraUpdateTests(unittest.TestCase):
     def run_script(self, setup="", args="--yes", expected=0, answers="", stderr_contains=()):
         with tempfile.TemporaryDirectory() as directory:
             trace = Path(directory) / "trace"
             trace.touch()
-            env = os.environ.copy()
-            env.pop("BASH_ENV", None)
+            env = isolated_env(Path(directory))
             result = subprocess.run(
                 ["bash", "-c", MOCKS + "\n" + setup + "\nmain " + args,
                  "test", str(SCRIPT), str(trace)],
@@ -603,6 +618,882 @@ runuser() {
         output, calls = self.run_script(setup, args="--dry-run --user-flatpak-dir " + shlex.quote(path))
         self.assertIn("Personal Flatpak installation for alice: " + path, output)
         self.assertEqual(calls, [])
+
+
+# The test copy redirects fixed hardware and state paths. Keep the actual
+# decision logic, JSON/TOML parsers, timeout worker and command dispatch.
+FAKE_HTTP = '''
+from pathlib import Path
+class Connection:
+    def __init__(self, host, timeout):
+        self.host = host
+    def request(self, method, path, headers):
+        with Path("requests").open("a") as log:
+            print(self.host, path, file=log)
+        if Path("error").exists():
+            raise OSError("untrusted response")
+        if Path("tls").exists():
+            import ssl
+            raise ssl.SSLError("untrusted response")
+    def getresponse(self):
+        self.status = 503 if Path("503").exists() else 200
+        return self
+    def read(self, limit):
+        return Path(self.host).read_bytes()[:limit]
+    def close(self):
+        pass
+http.client.HTTPSConnection = Connection
+'''
+
+FAKE_RPM_DB = r'''
+class MockIndex:
+    def __init__(self, rows):
+        self.rows = rows
+
+    def __iter__(self):
+        for self.number, value in self.rows:
+            yield value
+
+    def instance(self):
+        return self.number
+
+    def instances(self):
+        return [(number, 0) for number in self.number]
+
+class MockDatabase:
+    def dbCookie(self):
+        return Path("cookie").read_text()
+
+    def dbMatch(self, tag, name):
+        assert tag == "name"
+        data = json.loads(Path("database").read_text())
+        if name == "fedora-gpg-keys":
+            return [data["package"]]
+        assert name == "gpg-pubkey"
+        return MockIndex(data["keys"])
+
+    def dbIndex(self, tag):
+        assert tag == "name"
+        data = json.loads(Path("database").read_text())
+        if data.get("race"):
+            Path("cookie").write_text("another-change")
+        return MockIndex([(offsets, name) for name, offsets in data["index"].items()])
+
+def rpm_database():
+    return MockDatabase()
+'''
+
+FAKE_RPM = r'''#!/usr/bin/python3 -I
+from pathlib import Path
+import sys
+tool = Path(sys.argv[0]).name
+args = sys.argv[1:]
+with Path("trace").open("a") as log:
+    print(tool, *args, file=log)
+if tool == "rpmkeys":
+    assert args[:4] == ["--define", "_pkgverify_level all", "--checksig", "--"]
+else:
+    assert args[:4] == ["-qp", "--queryformat", r"%{NAME}-%{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}\n", "--"]
+for name in args[4:]:
+    content = Path(name).read_text()
+    if not content.startswith("signed:"):
+        sys.exit(1)
+    if tool == "rpm":
+        print(content.split(":", 1)[1])
+'''
+
+FAKE_REPOS = r'''#!/usr/bin/python3 -I
+from pathlib import Path
+import json
+import sys
+
+args = sys.argv[1:]
+def option(key):
+    return next(x.split(key, 1)[1] for x in args if x.startswith(key))
+
+if args[-2:] == ["offline", "reboot"]:
+    assert args[:2] == ["--setopt=assumeyes=False", "--setopt=defaultyes=False"]
+    with Path("trace").open("a") as trace:
+        print("dnf", *args, file=trace)
+    failure = Path("native")
+    mode = failure.read_text() if failure.exists() else ""
+    target = 46 if mode == "wrong" else 45
+    print(f"The system will now reboot to upgrade to release version {target}.", flush=True)
+    print("Is this ok [y/N]: ", file=sys.stderr, end="", flush=True)
+    if mode == "unplug":
+        Path("power/AC/online").write_text("0")
+    elif mode == "conflict":
+        Path("etc-update").touch()
+    elif mode == "stale":
+        Path("cookie").write_text("stale")
+    elif mode == "changed":
+        Path(Path("package-path").read_text()).write_text("replacement")
+    answer = sys.stdin.readline()
+    if answer.lower() == "y\n":
+        Path("approved").touch()
+        if mode == "failure":
+            sys.exit(1)
+        Path("offline/offline-transaction-state.toml").write_bytes(Path("ready").read_bytes())
+        Path("system-update").symlink_to(Path("offline").absolute())
+    sys.exit()
+
+release = option("--releasever=")
+tmp = Path(option("--setopt=system_cachedir="))
+assert tmp.parent == Path.cwd() and option("--setopt=cachedir=") == str(tmp)
+assert "--assumeno" in args and "--setopt=*.skip_if_unavailable=False" in args
+mode = Path("fail-" + release)
+mode = mode.read_text() if mode.exists() else ""
+if mode == "after" and Path("updated").exists():
+    mode = "unavailable"
+with Path("trace").open("a") as trace:
+    step = "variables" if "--dump-variables" in args else "packages" if "repoquery" in args else args[-3]
+    print("repositories", release, step, file=trace)
+if "--dump-variables" in args:
+    print("======== Variables: ========")
+    print("arch = x86_64")
+    print("basearch =", "aarch64" if mode == "variables" else "x86_64")
+    print("releasever =", "41" if mode == "override" else release)
+    sys.exit()
+if "repoquery" in args:
+    assert "--cacheonly" in args and "--available" in args and any(tmp.iterdir())
+    assert args[-1] == r"%{repoid} %{name} %{version} %{release} %{arch}\n"
+    arch = "aarch64" if mode == "arch" else "x86_64"
+    print("fedora fedora-release-common", "41" if mode == "marker" else release, f"1.fc{release} noarch")
+    print(f"fedora rpm 4.20.1 1.fc{release}", arch)
+    print("updates kernel-core 6.12.1", "1.fc41" if mode == "build" else f"1.fc{release}", arch)
+    print("third-party editor 2.0 1", "aarch64" if mode == "foreign" else "noarch")
+    sys.exit()
+assert not list(tmp.iterdir())
+assert args[-4:] in (["repo", "list", "--enabled", "--json"], ["repo", "info", "--enabled", "--json"])
+rows = []
+for name in ["fedora", "updates", "third-party"]:
+    if mode == "missing" and name == "fedora":
+        continue
+    row = dict(id=name, name=f"{name} {release} - x86_64", is_enabled=True)
+    if args[-3] == "info":
+        assert "--refresh" in args
+        if mode == "timeout":
+            print("updates", file=sys.stderr)
+            sys.exit(124)
+        if mode == "unavailable":
+            print("third-party 404", file=sys.stderr)
+            sys.exit(1)
+        if mode == "invalid":
+            print("bad json")
+            sys.exit()
+        if mode == "skipped" and name == "third-party":
+            continue
+        row.update(skip_if_unavailable=False, pkgs=0 if mode == "empty" else 7,
+                   available_pkgs=0 if mode == "excluded" else 6, pkg_gpgcheck=True, type="rpm-md",
+                   base_url=[], metalink=f"https://mirrors.fedoraproject.org/metalink?repo={name}-{release}&arch=x86_64",
+                   revision="1732541200", timestamp=1732541200, repo_gpgcheck=False)
+        row["mirrorlist"] = ""
+        if name == "updates":
+            row["metalink"] = f"https://mirrors.fedoraproject.org/metalink?repo=updates-released-f{release}&arch=x86_64"
+        if mode == "url" and name == "fedora":
+            row.update(base_url=["https://mirror.invalid/releases/41/Everything/aarch64/os/"], metalink="")
+        if mode == "metalink" and name == "updates":
+            row["metalink"] = row["metalink"].replace("x86_64", "aarch64")
+        if mode != "stale":
+            directory = tmp / (name + "-0123456789abcdef") / "repodata"
+            directory.mkdir(parents=True)
+            (directory / "repomd.xml").write_text('<repomd xmlns="http://linux.duke.edu/metadata/repo"><revision>1732541200</revision></repomd>')
+    rows.append(row)
+print(json.dumps(rows))
+'''
+
+UPGRADE_MOCKS = r'''
+require_fedora() { FEDORA_VERSION="${RELEASE:-44}"; }
+upgrade_terminal() { return 0; }
+dnf() {
+  printf 'dnf %s\n' "$*" >> "$TRACE"
+  while [[ "$1" == --setopt=* ]]; do shift; done
+  case "$*" in
+    --version) echo "dnf5 version ${VERSION:-5.4.10.0}" ;;
+    'system-upgrade download --help'|'offline status --help'|'offline reboot --help'|'check-upgrade --help')
+      return "${CAP_RC:-0}" ;;
+    'needs-restarting --help') return "${DNF_HELP_RC:-0}" ;;
+    'needs-restarting --reboothint')
+      if [[ -e updated ]]; then return "${AFTER_REBOOT_RC:-${DNF_REBOOT_RC:-0}}"; fi
+      return "${DNF_REBOOT_RC:-0}" ;;
+    'upgrade --refresh'|'upgrade --refresh -y'|'upgrade --refresh --releasever='*)
+      printf updated > updated
+      printf '%s' "${PRE_DOWNLOAD_COOKIE:-changed}" > cookie
+      return "${DNF_RC:-0}" ;;
+    'check-upgrade --refresh --releasever='*) return "${CHECK_RC:-0}" ;;
+    'system-upgrade download --releasever='*)
+      if [[ ${DOWNLOAD_RC:-0} != 0 ]]; then echo "signature or dependency error" >&2; return "$DOWNLOAD_RC"; fi
+      if [[ -n ${DOWNLOAD_COOKIE:-} ]]; then printf '%s' "$DOWNLOAD_COOKIE" > cookie; fi
+      cat template > offline/offline-transaction-state.toml
+      cat payload > offline/transaction.json
+      cat signed > "$(<package-path)"
+      if [[ $(<group-path) == /* ]]; then mkdir -p downloads/comps/{groups,environments}; fi
+      cat group > "$(<group-path)"
+      cat environment > "$(<environment-path)" ;;
+    'offline status')
+      if [[ -f offline/offline-transaction-state.toml ]]; then
+        printf 'An offline transaction was initiated by the following command:\n\tdnf system-upgrade download\n'
+      else
+        echo 'No offline transaction is stored.'
+      fi ;;
+    *) echo "Unexpected DNF command" >&2; exit 99 ;;
+  esac
+}
+'''
+
+def release_entry(version):
+    return dict(version=str(version), variant="KDE",
+                link=f"https://download.fedoraproject.org/pub/fedora/linux/releases/{version}/KDE/file.iso")
+
+
+class UpgradeTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        self.env = isolated_env(self.home)
+        self.script = self.home / "update a;$(exit 77)'x.sh"
+        source = SCRIPT.read_text()
+        source = source.replace("def fetch(host, path):", FAKE_HTTP + "\ndef fetch(host, path):")
+        source = source.replace("dt.datetime.now(dt.timezone.utc).date()", 'date(Path("today").read_text())')
+        source = source.replace("def rpm_database():\n    import rpm\n    ts = rpm.TransactionSet()\n"
+                                "    ts.openDB()\n    return ts", FAKE_RPM_DB)
+        for path, dest in [("/usr/lib/sysimage/libdnf5/offline", "offline"), ("/var/lib/dnf/offline", "downloads"),
+                           ("/etc/pki/rpm-gpg", "keys"),
+                           ("/system-update", "system-update"), ("/etc/system-update", "etc-update"),
+                           ("/sys/class/power_supply", "power"), ("/sys/class/dmi/id/chassis_type", "chassis"),
+                           ("/var/lib/PackageKit", "packagekit"), ("/var/tmp", "")]:
+            source = source.replace('"' + path + '"', '"' + str(self.home / dest) + '"')
+        self.assertIn("http.client.HTTPSConnection = Connection", source)
+        self.assertNotIn("import rpm", source)
+        self.assertNotIn('Path("/', source.replace('Path("' + str(self.home), 'Path("fixture'))
+        self.script.write_text(source.replace("os.uname().machine", '"x86_64"'))
+        for tool in ("rpm", "rpmkeys"):
+            self.write("bin/" + tool, FAKE_RPM)
+            (self.home / "bin" / tool).chmod(0o700)
+        (self.home / "bin/dnf").write_text(FAKE_REPOS)
+        (self.home / "bin/dnf").chmod(0o700)
+        self.write("today", "2026-12-15")
+        self.write("cookie", "initial")
+        (self.home / "downloads/packages").mkdir(parents=True)
+        self.write("chassis", "10")
+        self.write("power/AC/type", "Mains")
+        self.write("power/AC/online", "1")
+        self.write("power/BAT0/type", "Battery")
+        (self.home / "offline/packages").mkdir(parents=True)
+        for folder in ("offline", "downloads"):
+            (self.home / folder / "comps").mkdir()
+        self.feeds()
+        self.transaction()
+
+    def write(self, name, value):
+        path = self.home / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(value)
+
+    def feeds(self, versions=(45, 43, 44, 45, "46 Beta"), released="2026-11-03", extra=()):
+        self.write("fedoraproject.org", json.dumps([release_entry(v) for v in versions]))
+        rows = [dict(name=str(v), releaseDate=released if v == 45 else "2025-01-01",
+                     eolFrom="2026-12-02" if v < 44 else "2028-01-01") for v in (42, 43, 44, 45)]
+        self.write("endoflife.date", json.dumps(dict(result=dict(name="fedora", releases=rows + list(extra)))))
+
+    def transaction(self, version=2, existing=False, cookie="changed", target=45, status="download-complete",
+                    installed=44):
+        text = f'''[offline-transaction-state]
+state_version = {version}
+status = "{status}"
+system_releasever = "{installed}"
+target_releasever = "{target}"
+verb = "system-upgrade download"
+cmd_line = "dnf system-upgrade download --releasever={target}"
+cachedir = "/var/cache/libdnf5"
+module_platform_id = ""
+poweroff_after = false
+'''
+        if version == 2:
+            text += f'rpmdb_cookie = "{cookie}"\n'
+        package_path = "./packages/example.rpm" if version == 1 else str(self.home / "downloads/packages/example.rpm")
+        rpm = dict(nevra=f"fedora-release-common-{target}-1.noarch", action="Upgrade", reason="Dependency",
+                   repo_id="fedora", package_path=package_path)
+        replaced = dict(nevra=f"fedora-release-common-{installed}-1.noarch", action="Replaced",
+                        reason="Dependency", repo_id="@System")
+        # DNF5 5.2.18.0 stored both kinds together. 5.4.10.0 separates them.
+        group_path = "./comps/core.xml" if version == 1 else str(self.home / "downloads/comps/groups/core.xml")
+        env_path = "./comps/kde.xml" if version == 1 else str(self.home / "downloads/comps/environments/kde.xml")
+        group = dict(id="core", action="Upgrade", reason="User", repo_id="fedora",
+                     package_types="mandatory, default", group_path=group_path)
+        environment = dict(id="kde", action="Upgrade", repo_id="fedora", environment_path=env_path)
+        payload = json.dumps(dict(version="1.0", rpms=[rpm, replaced], groups=[group], environments=[environment]))
+        self.write("group-path", group_path if version == 2 else "offline/comps/core.xml")
+        self.write("environment-path", env_path if version == 2 else "offline/comps/kde.xml")
+        self.write("group", "<comps><group><id>core</id></group></comps>")
+        self.write("environment", "<comps><environment><id>kde</id></environment></comps>")
+        self.write("signed", f"signed:fedora-release-common-0:{target}-1.noarch")
+        self.write("package-path", package_path if version == 2 else "offline/packages/example.rpm")
+        self.write("payload", payload)
+        self.write("template", text)
+        self.write("ready", text.replace("download-complete", "ready"))
+        if existing:
+            self.write("offline/offline-transaction-state.toml", text)
+            self.write("offline/transaction.json", payload)
+            for filename, fixture in (("package-path", "signed"), ("group-path", "group"),
+                                      ("environment-path", "environment")):
+                self.write((self.home / filename).read_text(), (self.home / fixture).read_text())
+
+    def invoke(self, setup="", args="--system-upgrade", answers="", expected=0, command=None, terminal=False):
+        trace = self.home / "trace"
+        (self.home / "updated").unlink(missing_ok=True)
+        trace.write_text("")
+        mocks = MOCKS + UPGRADE_MOCKS + "\n" + setup
+        # Native DNF confirmation must be read from a terminal, even in the mock.
+        if terminal:
+            master, slave = os.openpty()
+            os.write(master, answers.encode() + b"\x04")
+        try:
+            result = subprocess.run(["bash", "-c", mocks + "\n" + (command or "main " + args),
+                                     "test", str(self.script), str(trace)], cwd=self.home, env=self.env,
+                                    stdin=slave if terminal else None, input=None if terminal else answers,
+                                    capture_output=True, text=True, timeout=12)
+        finally:
+            if terminal:
+                os.close(master)
+                os.close(slave)
+        self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+        self.assertNotIn("Unexpected DNF command", result.stderr)
+        self.assertNotIn("command not found", result.stderr)
+        return result.stdout, result.stderr, trace.read_text().splitlines()
+
+    def test_release_dates_and_copy_command(self):
+        for start in ("2026-11-03", "2024-02-29", "2025-12-30"):
+            self.feeds(released=start)
+            for age in (0, 41, 42, 43):
+                day = datetime.date.fromisoformat(start) + datetime.timedelta(days=age)
+                self.write("today", str(day))
+                out, err, calls = self.invoke(args="--yes")
+                self.assertNotIn("recommended next step", out.lower())
+                if age < 42:
+                    self.assertIn(f"another {42-age} day", err)
+                    self.assertIn(str(day + datetime.timedelta(days=42-age)), err)
+                    self.assertNotIn("--system-upgrade", err)
+                else:
+                    self.assertEqual(shlex.split(err.splitlines()[-1]),
+                                     ["sudo", "bash", str(self.script), "--system-upgrade"])
+                self.assertFalse(any("system-upgrade" in c for c in calls))
+
+    def test_versions_and_lifecycle(self):
+        for installed in (42, 43, 44, 45, 46):
+            _, err, _ = self.invoke(f"RELEASE={installed}", args="--yes")
+            if installed < 45:
+                self.assertIn(f"Next: Fedora {installed+1}", err)
+                self.assertIn("Latest stable: Fedora 45", err)
+                self.assertIn("--system-upgrade", err)
+            elif installed == 45:
+                self.assertEqual(err, "")
+            else:
+                self.assertIn("stale", err)
+        self.feeds((46, 44, 45), extra=[dict(name="46", releaseDate="2026-12-14")])
+        self.assertIn("--system-upgrade", self.invoke(args="--yes")[1])
+        self.assertIn("another 41", self.invoke("RELEASE=45", args="--yes")[1])
+        for bad in ("2027-01-01", "bad", "$(touch PWNED)", None):
+            self.feeds(released=bad)
+            err = self.invoke(args="--yes")[1]
+            self.assertIn("age is unknown", err)
+            self.assertNotIn("--system-upgrade", err)
+        self.feeds(extra=[dict(name="45", releaseDate="2026-01-01")])
+        self.assertIn("unknown", self.invoke(args="--yes")[1])
+        self.feeds((44, 46, "45 Beta", "$(touch PWNED)"))
+        self.assertIn("Cannot verify", self.invoke(expected=1)[1])
+        self.assertFalse((self.home / "PWNED").exists())
+
+    def test_advisory_failures_preserve_results(self):
+        for setup, status, args in (("", 0, "--yes"), ("DNF_RC=7", 1, "--yes"),
+                                    ("FLATPAK_UPDATE_RC=1\nSNAP_UPDATE_RC=1\nFW_UPDATE_RC=1", 1, "--yes"),
+                                    ("DNF_REBOOT_RC=1", 0, "--yes"), ("HAVE_FWUPD=0", 0, ""),
+                                    ('FW_DEVICES_JSON=\'{"Devices":[{"UpdateState":4,"Flags":["needs-shutdown"]}]}\'', 0, ""),
+                                    ("", 0, "--yes --skip-reboot-check")):
+            baseline = self.invoke(setup + "\nrun_advisory() { :; }", args, expected=status)
+            for failure in ("exit 77", "return 9", 'echo "$MISSING_VALUE"', "exit 127"):
+                with self.subTest(setup=setup, failure=failure):
+                    out, err, calls = self.invoke(setup + "\nrelease_info() { " + failure + "; }",
+                                                  args, expected=status)
+                    self.assertEqual((out, calls), (baseline[0], baseline[2]))
+                    self.assertEqual(out.count("==> Update summary"), 1)
+                    self.assertEqual(err, baseline[1] + "[WARN] Could not verify Fedora release information. Recommendation postponed.\n")
+            out, err, calls = self.invoke(setup, args, expected=status)
+            self.assertEqual((out, calls), (baseline[0], baseline[2]))
+            if status or "REBOOT_RC" in setup or "shutdown" in setup:
+                self.assertNotIn("--system-upgrade", err)
+
+    def test_fetch_failures_and_isolated_timeout(self):
+        baseline = self.invoke("run_advisory() { :; }", "--yes")
+        for file, value in (("error", ""), ("tls", ""), ("503", ""), ("fedoraproject.org", "{"),
+                            ("fedoraproject.org", "x" * 1048577)):
+            self.write(file, value)
+            out, err, calls = self.invoke(args="--yes")
+            self.assertEqual((out, calls), (baseline[0], baseline[2]))
+            self.assertEqual(err.count("[WARN]"), 1)
+            self.assertNotIn("untrusted", err)
+            (self.home / file).unlink()
+        lock = 'acquire_lock() { exec 9>lock; flock -n 9 || exit 98; }'
+        start = time.monotonic()
+        _, err, _ = self.invoke(lock + '''
+release_info() {
+  [[ ! -e /proc/$$/fd/9 ]] || exit 99
+  trap "" TERM
+  sleep 60
+}''', "--yes")
+        self.assertIn("postponed", err)
+        self.assertGreater(time.monotonic() - start, 4)
+        self.assertLess(time.monotonic() - start, 8)
+        self.invoke(lock, "--yes")
+
+    def test_deadline_includes_pipe_held_after_exit(self):
+        lock = 'acquire_lock() { exec 9>lock; flock -n 9 || exit 98; }'
+        baseline = self.invoke(lock + "\nrun_advisory() { :; }", "--yes")
+        start = time.monotonic()
+        out, err, calls = self.invoke(lock + '''
+release_info() {
+  sleep 30 >/dev/null &
+  echo "$!" > descendant
+  exit 77
+}''', "--yes")
+        self.assertLess(time.monotonic() - start, 6)
+        self.assertEqual((out, calls), (baseline[0], baseline[2]))
+        self.assertEqual(err.count("Recommendation postponed"), 1)
+        pid = int((self.home / "descendant").read_text())
+        # A dead process can briefly await reaping by the system's init.
+        try:
+            self.assertEqual(Path(f"/proc/{pid}/stat").read_text().split()[2], "Z")
+        except FileNotFoundError:
+            pass
+        self.invoke(lock, "--yes")
+
+    def test_stale_feed_even_when_intermediate_lifecycle_record_missing(self):
+        self.feeds((44, "45 Beta"))
+        self.write("endoflife.date", json.dumps({"result": {"name": "fedora", "releases": [
+            dict(name="44", releaseDate="2026-04-28", eolFrom="2027-06-02"),
+            dict(name="46", releaseDate="2026-12-01")]}}))
+        out, err, _ = self.invoke(args="--yes")
+        self.assertIn("without detected failures", out)
+        self.assertIn("stale", err)
+        self.assertNotIn("--system-upgrade", err)
+        out, err, calls = self.invoke(expected=1)
+        self.assertNotIn("latest verified stable", out)
+        self.assertIn("Cannot verify stable Fedora 45", err)
+        self.assertFalse(any(c.startswith("repositories") for c in calls))
+
+    def test_corrupt_or_different_staged_rpm(self):
+        for content, diagnostic in (("not an RPM", "signature or digest"),
+                                    ("signed:other-0:45-1.noarch", "identity differs")):
+            with self.subTest(content=content):
+                self.transaction(existing=True, cookie="initial")
+                self.write("downloads/packages/example.rpm", content)
+                out, err, calls = self.invoke(answers="y\ny\n", terminal=True, expected=1)
+                self.assertIn(diagnostic, err)
+                self.assertNotIn("Installation has not started", out)
+                self.assertTrue(any(c.startswith("rpmkeys ") for c in calls))
+                self.assertFalse(any(c.endswith("offline reboot") for c in calls))
+                self.assertFalse((self.home / "approved").exists())
+
+    def test_invalid_replay_items_block_resume(self):
+        for field, value in (("reason", None), ("reason", "invalid"), ("action", "Unknown"),
+                             ("nevra", "bad"), ("nevra", "fedora-release-common-46-1.noarch"),
+                             ("package_path", "../unrelated.rpm")):
+            with self.subTest(field=field, value=value):
+                self.transaction(existing=True, cookie="initial")
+                payload = json.loads((self.home / "payload").read_text())
+                item = payload["rpms"][0]
+                if value is None:
+                    del item[field]
+                else:
+                    item[field] = value
+                self.write("offline/transaction.json", json.dumps(payload))
+                _, err, calls = self.invoke(answers="y\ny\n", terminal=True, expected=1)
+                self.assertIn("Cannot verify offline work", err)
+                self.assertFalse(any(c.endswith("offline reboot") for c in calls))
+
+    def test_comps_requires_matching_directory_and_xml_identity(self):
+        for kind, wrong in (("group", "environments"), ("environment", "groups")):
+            with self.subTest(kind=kind):
+                self.transaction(existing=True, cookie="initial")
+                payload = json.loads((self.home / "payload").read_text())
+                item = payload[kind + "s"][0]
+                path = Path(item[kind + "_path"])
+                for folder in (wrong, kind + "s/nested"):
+                    misplaced = path.parent.parent / folder / path.name
+                    self.write(misplaced, path.read_text())
+                    item[kind + "_path"] = str(misplaced)
+                    self.write("offline/transaction.json", json.dumps(payload))
+                    _, err, calls = self.invoke(answers="y\ny\n", terminal=True, expected=1)
+                    self.assertIn("Unexpected offline file location", err)
+                    self.assertFalse(any(c.endswith("offline reboot") for c in calls))
+                self.transaction(existing=True, cookie="initial")
+                self.write(path, f"<comps><{kind}><id>other</id></{kind}></comps>")
+                self.assertIn("identity mismatch", self.invoke(expected=1)[1])
+
+    def test_comps_directory_links_block_resume(self):
+        self.transaction(existing=True, cookie="initial")
+        for folder in ("comps", "comps/groups", "comps/environments"):
+            with self.subTest(folder=folder):
+                path = self.home / "downloads" / folder
+                moved = path.rename(self.home / "redirected")
+                path.symlink_to(moved)
+                _, err, calls = self.invoke(answers="y\ny\n", terminal=True, expected=1)
+                self.assertIn("Unexpected offline", err)
+                self.assertFalse(any(c.endswith("offline reboot") for c in calls))
+                path.unlink()
+                moved.rename(path)
+
+    def test_native_prompt_guards(self):
+        for event, diagnostic in (("unplug", "external power"), ("changed", "changed during DNF"),
+                                  ("stale", "stale"), ("wrong", "expected upgrade destination"),
+                                  ("conflict", "already scheduled")):
+            with self.subTest(event=event):
+                self.transaction(existing=True, cookie="initial")
+                self.write("native", event)
+                _, err, calls = self.invoke(answers="y\ny\n", terminal=True, expected=1)
+                self.assertIn("Is this ok [y/N]", err)
+                self.assertIn(diagnostic, err)
+                self.assertEqual(sum(c.endswith("offline reboot") for c in calls), 1)
+                self.assertFalse((self.home / "approved").exists())
+                self.assertFalse((self.home / "system-update").exists())
+                self.write("power/AC/online", "1")
+                self.write("cookie", "initial")
+                (self.home / "etc-update").unlink(missing_ok=True)
+
+    def test_no_native_consent_by_pipe_blank_or_eof(self):
+        self.transaction(existing=True, cookie="initial")
+        for terminal, answers, code in ((False, "y\ny\n", 1), (True, "y\n\n", 0), (True, "y\n", 1)):
+            self.invoke(answers=answers, terminal=terminal, expected=code)
+            self.assertFalse((self.home / "approved").exists())
+
+    def test_recheck_after_preparation_and_fresh_old_format_verification(self):
+        self.write("fail-45", "after")
+        _, err, calls = self.invoke(answers="y\n", expected=1)
+        self.assertIn("may have changed", err)
+        self.assertFalse(any("download --releasever=" in c for c in calls))
+        (self.home / "fail-45").unlink()
+        self.transaction(1)
+        self.write("signed", "unsigned")
+        _, err, calls = self.invoke("VERSION=5.2.18.0", answers="y\n", expected=1)
+        self.assertIn("signature or digest", err)
+        self.assertFalse(any(c.endswith("offline reboot") for c in calls))
+
+    def test_no_advisory_on_aborts_or_preview(self):
+        for setup, args, rc in (("DNF_RC=130", "", 130), ("SNAP_QUERY_RC=143", "--yes", 143),
+                                ("update_flatpak_if_installed() { exit 7; }", "", 7),
+                                ("acquire_lock() { exit 1; }", "", 1), ("DF_RC=1", "", 1),
+                                ("", "--dry-run", 0), ("", "--bad", 1), ("", "--help", 0)):
+            self.invoke(setup, args, expected=rc)
+            self.assertFalse((self.home / "requests").exists())
+
+    def test_conflicts_and_preview(self):
+        for option in ("--yes", "-y", "--skip-reboot-check", "--user-flatpak-dir /abs"):
+            for args in (f"{option} --system-upgrade", f"--system-upgrade {option} --dry-run"):
+                _, err, calls = self.invoke(args=args, expected=1)
+                self.assertIn("conflicts", err)
+                self.assertFalse(calls)
+        self.invoke(args="--system-upgrade=45", expected=1)
+        for args in ("--dry-run --system-upgrade", "--system-upgrade --dry-run"):
+            out, _, calls = self.invoke(args=args)
+            self.assertIn("44 → 45", out)
+            self.assertFalse(calls)
+        self.assertFalse((self.home / "requests").exists())
+
+    def test_repository_failures(self):
+        for release in (42, 43):
+            for failure, message in (("timeout", "timed out"), ("unavailable", "third-party"),
+                                     ("missing", "fedora"), ("stale", "fresh"), ("empty", "fresh"),
+                                     ("skipped", "third-party"), ("invalid", "invalid JSON"),
+                                     ("variables", "architecture"), ("override", "release or architecture"),
+                                     ("arch", "fedora"), ("excluded", "fresh"), ("foreign", "third-party"),
+                                     ("marker", "fedora"), ("build", "updates"),
+                                     ("url", "contradicts"), ("metalink", "contradicts")):
+                with self.subTest(release=release, failure=failure):
+                    name = f"fail-{release}"
+                    self.write(name, failure)
+                    _, err, calls = self.invoke("RELEASE=42", answers="y\ny\ny\n", expected=1)
+                    self.assertIn("42 → 43", err)
+                    self.assertIn(message, err)
+                    self.assertIn("No packages were changed", err)
+                    self.assertIn("Check connectivity", err)
+                    self.assertFalse(any("upgrade --refresh" in c or "--releasever=" in c for c in calls))
+                    self.assertFalse((self.home / "updated").exists())
+                    (self.home / name).unlink()
+
+    def test_upgrade_order_and_both_formats(self):
+        for version in (1, 2):
+            self.transaction(version)
+            out, err, calls = self.invoke("VERSION=5.2.18.0" if version == 1 else "", answers="yes\ny\ny\n", terminal=True)
+            self.assertIn("scheduled the verified upgrade", out)
+            self.assertNotIn("Update summary", out)
+            self.assertEqual([x for x in calls if x.startswith("repositories") or "--setopt=" in x], [
+                *[f"repositories {v} {op}" for v in (44, 45) for op in ("variables", "list", "info", "packages")],
+                "dnf --setopt=assumeyes=False --setopt=*.skip_if_unavailable=False upgrade --refresh --releasever=44",
+                "dnf --setopt=assumeyes=False --setopt=*.skip_if_unavailable=False check-upgrade --refresh --releasever=44",
+                *[f"repositories 45 {op}" for op in ("variables", "list", "info", "packages")],
+                "dnf --setopt=assumeyes=False --setopt=*.skip_if_unavailable=False system-upgrade download --releasever=45",
+                "dnf --setopt=assumeyes=False --setopt=defaultyes=False offline reboot"])
+            self.assertFalse(any(c.startswith(("snap ", "flatpak ", "fwupdmgr update", "fwupdmgr refresh")) for c in calls))
+            (self.home / "system-update").unlink()
+            shutil.rmtree(self.home / "offline")
+            (self.home / "offline/packages").mkdir(parents=True)
+
+    def key_download(self, version, change="key", target=45):
+        def db_cookie(index):
+            data = bytearray()
+            for name, offsets in index.items():
+                data.extend(name.encode())
+                for offset in offsets:
+                    data.extend(offset.to_bytes(4, sys.byteorder))
+            return hashlib.sha256(data).hexdigest()
+
+        key = self.home / f"keys/RPM-GPG-KEY-fedora-{target}-primary"
+        self.write(key, "-----BEGIN PGP PUBLIC KEY BLOCK-----\n\ndGFyZ2V0\n=AAAA\n-----END PGP PUBLIC KEY BLOCK-----\n")
+        package = dict(filenames=[str(key)], filedigestalgo=8,
+                       filedigests=[hashlib.sha256(key.read_bytes()).hexdigest()])
+        old = dict(arch=None, os=None, pubkeys=["b2xk"])
+        added = dict(arch=None, os=None, pubkeys=["dGFy\nZ2V0\n"])
+        index = {"fedora-gpg-keys": [3], "gpg-pubkey": [4], "kernel": [5, 6]}
+        before = db_cookie(index)
+        index["gpg-pubkey"].append(7)
+        if change == "reinstalled":
+            index["kernel"] = [5, 8]
+        elif change == "removed":
+            index["kernel"] = [5]
+        elif change == "extra":
+            index["another-package"] = [8]
+        elif change == "replaced key":
+            index["gpg-pubkey"] = [7]
+        elif change == "other key":
+            added["pubkeys"] = ["b3RoZXI="]
+        elif change == "ordinary rpm":
+            added.update(arch="noarch", os="linux")
+        elif change == "tampered":
+            self.write(key, key.read_text() + "\n")
+        elif change == "missing":
+            key.unlink()
+        after = db_cookie(index)
+        if change == "incomplete index":
+            index["gpg-pubkey"].append(9)
+        self.write("database", json.dumps(dict(package=package, keys=[[4, old], [7, added]],
+                                               index=index, race=change == "race")))
+        self.transaction(version, cookie=before if change == "stale state" else after,
+                         installed=target - 1, target=target)
+        dnf = "5.2.18.0" if version == 1 else "5.4.10.0"
+        return f"RELEASE={target - 1} VERSION={dnf} PRE_DOWNLOAD_COOKIE={before} DOWNLOAD_COOKIE={after}"
+
+    def test_target_key_only_download_both_formats(self):
+        for version in (1, 2):
+            with self.subTest(version=version):
+                out, err, calls = self.invoke(self.key_download(version), answers="y\ny\ny\n", terminal=True)
+                self.assertIn("Verified the Fedora 45 signing key", err)
+                self.assertIn("scheduled the verified upgrade", out)
+                self.assertTrue(any(c.startswith("rpmkeys ") for c in calls))
+                self.assertTrue((self.home / "approved").exists())
+                (self.home / "system-update").unlink()
+                (self.home / "approved").unlink()
+                shutil.rmtree(self.home / "offline")
+                (self.home / "offline/packages").mkdir(parents=True)
+
+    def test_key_import_never_masks_other_changes(self):
+        for version, change in ((1, "reinstalled"), (2, "removed"), (1, "extra"), (2, "replaced key"),
+                                (1, "other key"), (2, "ordinary rpm"), (1, "tampered"), (2, "missing"),
+                                (1, "incomplete index"), (2, "race"), (2, "stale state")):
+            with self.subTest(version=version, change=change):
+                setup = self.key_download(version, change)
+                out, err, calls = self.invoke(setup, answers="y\ny\ny\n", terminal=True, expected=1)
+                self.assertIn("stale" if change == "stale state" else "Cannot verify RPM database changes", err)
+                self.assertIn("may have changed", err)
+                self.assertNotIn("Installation has not started", out)
+                self.assertFalse(any(c.endswith("offline reboot") or "clean" in c for c in calls))
+                self.assertEqual((self.home / "offline/transaction.json").read_bytes(),
+                                 (self.home / "payload").read_bytes())
+                shutil.rmtree(self.home / "offline")
+                shutil.rmtree(self.home / "downloads")
+                for folder in ("offline", "downloads"):
+                    for subdir in ("packages", "comps"):
+                        (self.home / folder / subdir).mkdir(parents=True)
+
+    def test_key_exception_ends_before_reboot_and_resume(self):
+        self.write("native", "stale")
+        _, err, _ = self.invoke(self.key_download(1), answers="y\ny\ny\n", terminal=True, expected=1)
+        self.assertIn("Verified the Fedora 45 signing key", err)
+        self.assertIn("stale", err)
+        self.assertFalse((self.home / "approved").exists())
+        self.assertIn("without a stored RPM cookie", self.invoke(expected=1)[1])
+
+    def test_postpone_and_resume(self):
+        out, err, calls = self.invoke(answers="y\nn\n", terminal=True)
+        self.assertNotIn("cannot safely resume", err)
+        self.assertIn("postponed", out)
+        self.assertNotIn("dnf --setopt=assumeyes=False --setopt=defaultyes=False offline reboot", calls)
+        out, _, calls = self.invoke("DF_RC=1", answers="y\ny\n", terminal=True)
+        self.assertIn("scheduled the verified upgrade", out)
+        self.assertFalse(any(c.startswith(("repositories", "df ")) or "download --releasever" in c for c in calls))
+
+    def test_old_state_cannot_resume(self):
+        setup = self.key_download(1, target=43)
+        # Approve the expired intermediate release and preparation, then postpone.
+        out, err, _ = self.invoke(setup, answers="y\ny\n\n", terminal=True)
+        self.assertIn("postponed", out)
+        self.assertIn("Verified the Fedora 43 signing key", err)
+        self.assertLess(err.index("cannot safely resume"), err.index("Restart now and install Fedora 43?"))
+        self.assertLess(err.index("manual recovery may be necessary"), err.index("Restart now"))
+        _, err, calls = self.invoke(setup, answers="y\n", expected=1)
+        self.assertIn("without a stored RPM cookie", err)
+        self.assertNotIn("sudo dnf offline reboot", err)
+        self.assertFalse(any("clean" in c or "--releasever=" in c for c in calls))
+
+    def test_ordinary_update_stales_prepared_work(self):
+        self.transaction(existing=True, cookie="initial")
+        _, _, calls = self.invoke(args="--yes")
+        self.assertFalse(any("offline" in c or "repositories" in c for c in calls))
+        _, err, calls = self.invoke(answers="y\n", expected=1)
+        self.assertIn("stale", err)
+        self.assertNotIn("dnf --setopt=assumeyes=False --setopt=defaultyes=False offline reboot", calls)
+
+    def test_conflicting_offline_work(self):
+        for opts in (dict(status="ready"), dict(status="download-incomplete"), dict(target=46), dict(version=3)):
+            self.transaction(existing=True, cookie="initial", **opts)
+            _, err, calls = self.invoke(expected=1)
+            self.assertIn("inspect", err.lower())
+            self.assertFalse(any(c.startswith("repositories") or "--setopt" in c for c in calls))
+        self.transaction(existing=True, cookie="initial")
+        (self.home / "etc-update").symlink_to("missing")
+        self.assertIn("scheduled", self.invoke(expected=1)[1])
+
+    def test_readiness_errors(self):
+        for setup in ("CAP_RC=1", "FW_JSON_SUPPORTED=0", "HAVE_FWUPD=0", "FW_REBOOT_RC=1", "DNF_HELP_RC=1",
+                      "DNF_REBOOT_RC=1", "DF_RC=1", "upgrade_terminal() { return 1; }",
+                      'FW_DEVICES_JSON=\'{"Devices":[{"UpdateState":4,"Flags":["needs-shutdown"]}]}\''):
+            _, err, calls = self.invoke(setup, answers="y\ny\n", expected=1)
+            self.assertIn("No packages were changed", err)
+            self.assertFalse(any(c.startswith("repositories") or "--setopt" in c for c in calls))
+        self.write("power/AC/online", "0")
+        self.assertIn("external power", self.invoke(expected=1)[1])
+        shutil.rmtree(self.home / "power/BAT0")
+        self.assertIn("external power", self.invoke(expected=1)[1])
+        self.write("chassis", "3")
+        self.assertIn("cancelled", self.invoke(answers="n\n")[0])
+
+    def test_consent(self):
+        for args in ("n\n", "\n", "no\n", ""):
+            _, err, calls = self.invoke(answers=args, expected=0 if args else 1)
+            self.assertFalse(any("--setopt" in c for c in calls))
+            if not args:
+                self.assertIn("No input", err)
+        for released in ("2026-12-14", None):
+            self.feeds(released=released)
+            for answers in ("\n", "yes\nno\n"):
+                _, _, calls = self.invoke(answers=answers)
+                self.assertFalse(any("--setopt" in c for c in calls))
+        self.assertIn("cancelled", self.invoke("RELEASE=42", answers="n\n")[0])
+
+    def test_failures_stop_before_reboot(self):
+        for setup, expected in (("DNF_RC=1", 1), ("CHECK_RC=100", 1), ("CHECK_RC=4", 1),
+                                ("AFTER_REBOOT_RC=1", 1), ("DOWNLOAD_RC=1", 1), ("DOWNLOAD_RC=130", 130)):
+            _, err, calls = self.invoke(setup, answers="y\ny\n", expected=expected)
+            self.assertIn("may have changed", err)
+            self.assertNotIn("dnf --setopt=assumeyes=False --setopt=defaultyes=False offline reboot", calls)
+            if "DOWNLOAD" not in setup:
+                self.assertFalse(any("download --releasever" in c for c in calls))
+        self.assertIn("Update summary", self.invoke(args="--yes")[0])
+
+    def test_reboot_rechecks(self):
+        self.transaction(existing=True, cookie="initial")
+        for change in ("echo 0 > power/AC/online", "echo other > cookie", "echo replaced > downloads/packages/example.rpm"):
+            _, _, calls = self.invoke("upgrade_consent() { " + change + "; }", expected=1)
+            self.assertNotIn("dnf --setopt=assumeyes=False --setopt=defaultyes=False offline reboot", calls)
+            self.write("power/AC/online", "1")
+            self.write("cookie", "initial")
+        self.transaction(existing=True, cookie="initial")
+        self.write("native", "failure")
+        self.assertIn("reboot request failed", self.invoke(answers="y\ny\n", terminal=True, expected=1)[1])
+        self.write("native", "")
+        self.assertIn("did not schedule", self.invoke(answers="y\nn\n", terminal=True)[0])
+
+    def test_external_updater_and_missing_files(self):
+        self.write("packagekit/prepared-update", "other work")
+        self.assertIn("PackageKit", self.invoke(expected=1)[1])
+        self.assertIn("Update summary", self.invoke(args="--yes")[0])
+        (self.home / "packagekit/prepared-update").unlink()
+        self.transaction(existing=True)
+        for missing in ("packages/example.rpm", "transaction.json", "offline-transaction-state.toml"):
+            self.transaction(existing=True)
+            ((self.home / "downloads" if missing.startswith("packages/") else self.home / "offline") / missing).unlink()
+            _, err, calls = self.invoke(answers="yes\n", expected=1)
+            self.assertIn("Cannot verify offline work", err)
+            self.assertFalse(any("--setopt" in c for c in calls))
+
+    def test_verified_current_and_unverified_target(self):
+        out, _, calls = self.invoke("RELEASE=45")
+        self.assertIn("latest verified stable", out)
+        self.assertFalse(any(c.startswith("repositories") or "--setopt" in c for c in calls))
+        self.write("fedoraproject.org", "invalid")
+        _, err, calls = self.invoke(answers="yes\n", expected=1)
+        self.assertIn("Cannot verify stable releases", err)
+        self.assertFalse(any(c.startswith("repositories") or "--setopt" in c for c in calls))
+
+    def test_advisory_missing_dependencies_closed_output_and_custom_user(self):
+        for tool in ("python3", "timeout"):
+            path = self.home / "bin" / tool
+            path.unlink()
+            try:
+                out, err, _ = self.invoke("HAVE_PYTHON=0", "--yes")
+                self.assertIn("without detected failures", out)
+                self.assertIn("postponed", err)
+            finally:
+                path.symlink_to(shutil.which(tool))
+        for status in (0, 1):
+            out, _, _ = self.invoke(f"DNF_RC={status}", expected=status, command="main --yes 2>&-")
+            self.assertEqual(out.count("==> Update summary"), 1)
+        setup = """
+SUDO_USER=alice
+id() { echo 987654; }
+getent() { echo alice:x:987654:987654::/home/alice:/bin/bash; }
+runuser() { printf 'runuser %s\\n' "$*" >> "$TRACE"; }
+"""
+        args = "--yes --user-flatpak-dir '/custom path'"
+        out, _, calls = self.invoke(setup + "\nrun_advisory() { :; }", args)
+        result = self.invoke(setup + "\nrelease_info() { exit 77; }", args)
+        self.assertEqual((out, calls), (result[0], result[2]))
+        self.assertIn("FLATPAK_USER_DIR=/custom path", str(calls))
+
+    def test_lost_input_and_signal_after_download(self):
+        _, err, calls = self.invoke(answers="y\n", expected=1)
+        self.assertIn("No input received", err)
+        self.assertIn("offline download may remain", err)
+        self.assertNotIn("dnf --setopt=assumeyes=False --setopt=defaultyes=False offline reboot", calls)
+        for signal, code in (("INT", 130), ("TERM", 143)):
+            _, err, calls = self.invoke('upgrade_consent() { kill -' + signal + ' "$BASHPID"; }',
+                                        expected=code)
+            self.assertIn("interrupted", err)
+            self.assertNotIn("dnf --setopt=assumeyes=False --setopt=defaultyes=False offline reboot", calls)
+
+    def test_real_argument_and_platform_guards_in_fixture(self):
+        source = self.script.read_text().replace("/etc/os-release", str(self.home / "os-release"))
+        source = source.replace("/run/ostree-booted", str(self.home / "ostree-booted"))
+        source = source.replace('${EUID:-$(id -u)}', '1000')
+        self.script.write_text(source)
+        self.write("os-release", "ID=fedora\n")
+        prefix = 'source "$1"\nrpm() { echo 44; }\n'
+        command = prefix + "main --system-upgrade"
+        self.assertIn("run as root", self.invoke(command=command, expected=1)[1])
+        self.assertIn("local candidate", self.invoke(command=command + " --dry-run")[0])
+        piped = prefix + 'require_root_unless_dry_run() { :; }\nmain --system-upgrade'
+        self.assertIn("terminal", self.invoke(command=piped, answers="yes\n", expected=1)[1])
+        self.write("ostree-booted", "")
+        self.assertIn("Atomic", self.invoke(command=command + " --dry-run", expected=1)[1])
+        self.assertFalse((self.home / "requests").exists())
+
+    def test_upgrade_lock_failure_then_ordinary_run(self):
+        lock = 'acquire_lock() { exec 9>lock; flock -n 9 || die "lock busy"; }'
+        self.invoke(lock + "\nCAP_RC=1", expected=1)
+        self.invoke(lock, args="--yes")
+        _, err, calls = self.invoke(lock + "\nexec 8>lock; flock -n 8", expected=1)
+        self.assertIn("lock busy", err)
+        self.assertFalse(calls)
 
 
 if __name__ == "__main__":
