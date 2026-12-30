@@ -119,7 +119,7 @@ snap() {
 def isolated_env(home):
     tools = home / "bin"
     tools.mkdir()
-    for name in ("awk", "bash", "cat", "cut", "env", "flock", "grep", "python3", "realpath",
+    for name in ("awk", "bash", "cat", "cut", "env", "flock", "grep", "mkdir", "python3", "realpath",
                  "sleep", "stat", "timeout"):
         (tools / name).symlink_to(shutil.which(name))
     return dict(HOME=str(home), PATH=str(tools), LC_ALL="C.UTF-8",
@@ -786,7 +786,9 @@ dnf() {
       cat template > offline/offline-transaction-state.toml
       cat payload > offline/transaction.json
       cat signed > "$(<package-path)"
-      cat comps > "$(<group-path)" ;;
+      if [[ $(<group-path) == /* ]]; then mkdir -p downloads/comps/{groups,environments}; fi
+      cat group > "$(<group-path)"
+      cat environment > "$(<environment-path)" ;;
     'offline status')
       if [[ -f offline/offline-transaction-state.toml ]]; then
         printf 'An offline transaction was initiated by the following command:\n\tdnf system-upgrade download\n'
@@ -872,12 +874,17 @@ poweroff_after = false
                    repo_id="fedora", package_path=package_path)
         replaced = dict(nevra="fedora-release-common-44-1.noarch", action="Replaced",
                         reason="Dependency", repo_id="@System")
-        group_path = "./comps/core.xml" if version == 1 else str(self.home / "downloads/comps/core.xml")
+        # DNF5 5.2.18.0 stored both kinds together. 5.4.10.0 separates them.
+        group_path = "./comps/core.xml" if version == 1 else str(self.home / "downloads/comps/groups/core.xml")
+        env_path = "./comps/kde.xml" if version == 1 else str(self.home / "downloads/comps/environments/kde.xml")
         group = dict(id="core", action="Upgrade", reason="User", repo_id="fedora",
                      package_types="mandatory, default", group_path=group_path)
-        payload = json.dumps(dict(version="1.0", rpms=[rpm, replaced], groups=[group]))
+        environment = dict(id="kde", action="Upgrade", repo_id="fedora", environment_path=env_path)
+        payload = json.dumps(dict(version="1.0", rpms=[rpm, replaced], groups=[group], environments=[environment]))
         self.write("group-path", group_path if version == 2 else "offline/comps/core.xml")
-        self.write("comps", "<comps><group><id>core</id></group></comps>")
+        self.write("environment-path", env_path if version == 2 else "offline/comps/kde.xml")
+        self.write("group", "<comps><group><id>core</id></group></comps>")
+        self.write("environment", "<comps><environment><id>kde</id></environment></comps>")
         self.write("signed", f"signed:fedora-release-common-0:{target}-1.noarch")
         self.write("package-path", package_path if version == 2 else "offline/packages/example.rpm")
         self.write("payload", payload)
@@ -886,7 +893,8 @@ poweroff_after = false
         if existing:
             self.write("offline/offline-transaction-state.toml", text)
             self.write("offline/transaction.json", payload)
-            for filename, fixture in (("package-path", "signed"), ("group-path", "comps")):
+            for filename, fixture in (("package-path", "signed"), ("group-path", "group"),
+                                      ("environment-path", "environment")):
                 self.write((self.home / filename).read_text(), (self.home / fixture).read_text())
 
     def invoke(self, setup="", args="--system-upgrade", answers="", expected=0, command=None, terminal=False):
@@ -1060,9 +1068,38 @@ release_info() {
                 _, err, calls = self.invoke(answers="y\ny\n", terminal=True, expected=1)
                 self.assertIn("Cannot verify offline work", err)
                 self.assertFalse(any(c.endswith("offline reboot") for c in calls))
+
+    def test_comps_requires_matching_directory_and_xml_identity(self):
+        for kind, wrong in (("group", "environments"), ("environment", "groups")):
+            with self.subTest(kind=kind):
+                self.transaction(existing=True, cookie="initial")
+                payload = json.loads((self.home / "payload").read_text())
+                item = payload[kind + "s"][0]
+                path = Path(item[kind + "_path"])
+                for folder in (wrong, kind + "s/nested"):
+                    misplaced = path.parent.parent / folder / path.name
+                    self.write(misplaced, path.read_text())
+                    item[kind + "_path"] = str(misplaced)
+                    self.write("offline/transaction.json", json.dumps(payload))
+                    _, err, calls = self.invoke(answers="y\ny\n", terminal=True, expected=1)
+                    self.assertIn("Unexpected offline file location", err)
+                    self.assertFalse(any(c.endswith("offline reboot") for c in calls))
+                self.transaction(existing=True, cookie="initial")
+                self.write(path, f"<comps><{kind}><id>other</id></{kind}></comps>")
+                self.assertIn("identity mismatch", self.invoke(expected=1)[1])
+
+    def test_comps_directory_links_block_resume(self):
         self.transaction(existing=True, cookie="initial")
-        self.write("downloads/comps/core.xml", "<comps><group><id>other</id></group></comps>")
-        self.assertIn("identity mismatch", self.invoke(expected=1)[1])
+        for folder in ("comps", "comps/groups", "comps/environments"):
+            with self.subTest(folder=folder):
+                path = self.home / "downloads" / folder
+                moved = path.rename(self.home / "redirected")
+                path.symlink_to(moved)
+                _, err, calls = self.invoke(answers="y\ny\n", terminal=True, expected=1)
+                self.assertIn("Unexpected offline", err)
+                self.assertFalse(any(c.endswith("offline reboot") for c in calls))
+                path.unlink()
+                moved.rename(path)
 
     def test_native_prompt_guards(self):
         for event, diagnostic in (("unplug", "external power"), ("changed", "changed during DNF"),

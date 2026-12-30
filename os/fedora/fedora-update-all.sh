@@ -875,9 +875,10 @@ def validate_payload(directory, folders, target, verify):
     release_package = False
     reasons = {"None", "Dependency", "User", "Clean", "Weak Dependency", "Group", "External User"}
 
-    def staged_file(location, subdir):
+    def staged_file(location, *subdirs):
         path = directory / location
-        if path.parent not in {folder / subdir for folder in folders} or path.parent.is_symlink():
+        allowed = {folder / subdir for folder in folders for subdir in subdirs}
+        if path.parent not in allowed or path.parent.is_symlink():
             stop("Unexpected offline file location.")
         info = path.lstat()
         if not stat.S_ISREG(info.st_mode) or not info.st_size or path in observed:
@@ -904,7 +905,8 @@ def validate_payload(directory, folders, target, verify):
                         v.strip() not in ("mandatory", "default", "optional", "conditional")
                         for v in item["package_types"].split(",")):
                     stop("Invalid DNF group package types.")
-                path = staged_file(item[kind + "_path"], "comps")
+                # DNF5 5.2.18.0 uses flat comps. 5.4.10.0 separates the two kinds.
+                path = staged_file(item[kind + "_path"], "comps", f"comps/{collection}")
                 xml = path.read_bytes()
                 if ET.fromstring(xml).findtext(f"{kind}/id") != item["id"]:
                     stop("Offline group or environment identity mismatch.")
@@ -956,7 +958,7 @@ def offline(installed, target, phase, before):
     scheduled = check_conflicts(phase == "requested")
     folders = (directory, Path("/var/lib/dnf/offline"))
     for folder in folders:
-        if folder.is_symlink() or (folder / "packages").is_symlink():
+        if folder.is_symlink() or (folder / "packages").is_symlink() or (folder / "comps").is_symlink():
             stop("Unexpected offline directory link. Inspect DNF storage.")
     if not exists(state):
         for folder in folders:
