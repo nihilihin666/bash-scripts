@@ -295,8 +295,14 @@ or power source and retry. No dependencies are installed automatically.
 3. Confirm preparation to update current DNF packages interactively. If updates
    remain or a reboot or power cycle becomes necessary, complete that work
    and rerun the same command. DNF then reviews and downloads one upgrade.
-   Review the transaction and key prompts carefully. The script skips Flatpak,
-   Snap and firmware installation in this mode.
+   Review the transaction and key prompts carefully. Some RPM versions
+   record signing keys in the package database. If that database changes
+   during download, the script proceeds only when the sole change is adding
+   the target Fedora primary key. It checks the key against the installed
+   `fedora-gpg-keys` package and verifies both database cookies. Other changes,
+   including third-party key additions, stop preparation. Inspect the package
+   history and signing keys before proceeding. The script never imports keys
+   itself and skips Flatpak, Snap and firmware installation in this mode.
 4. Before offering a restart, the script checks DNF's transaction records,
    referenced group and environment files, and each downloaded RPM. It uses
    `rpmkeys` to verify signatures and digests against your system keyring and
@@ -320,8 +326,10 @@ Declining the restart leaves the download staged. Run `--system-upgrade` again
 to verify it without a second download. Newer DNF5 state includes an RPM
 database cookie that can detect intervening package changes. Ordinary updates
 remain available and can invalidate staged work. Older DNF5 such as 5.2.18.0
-lacks this cookie. The script can compare the RPM database before and after a
-fresh download in one run, but refuses to resume that older state later.
+lacks this cookie. The script checks the database in the same run and warns
+before the restart question that postponing may require manual recovery.
+A later run refuses to resume that older state. After download, even a new
+signing key that changes the database cookie invalidates the verified state.
 
 For an interrupted, stale, scheduled or unidentified transaction, inspect
 `sudo dnf offline status`, `/system-update` and `/etc/system-update`. A status

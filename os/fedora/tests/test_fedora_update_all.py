@@ -4,6 +4,7 @@ All update commands and system preconditions are mocked; no real updates run.
 """
 
 import datetime
+import hashlib
 import json
 import shutil
 import time
@@ -11,6 +12,7 @@ import os
 from pathlib import Path
 import subprocess
 import shlex
+import sys
 import tempfile
 import unittest
 
@@ -643,6 +645,44 @@ class Connection:
 http.client.HTTPSConnection = Connection
 '''
 
+FAKE_RPM_DB = r'''
+class MockIndex:
+    def __init__(self, rows):
+        self.rows = rows
+
+    def __iter__(self):
+        for self.number, value in self.rows:
+            yield value
+
+    def instance(self):
+        return self.number
+
+    def instances(self):
+        return [(number, 0) for number in self.number]
+
+class MockDatabase:
+    def dbCookie(self):
+        return Path("cookie").read_text()
+
+    def dbMatch(self, tag, name):
+        assert tag == "name"
+        data = json.loads(Path("database").read_text())
+        if name == "fedora-gpg-keys":
+            return [data["package"]]
+        assert name == "gpg-pubkey"
+        return MockIndex(data["keys"])
+
+    def dbIndex(self, tag):
+        assert tag == "name"
+        data = json.loads(Path("database").read_text())
+        if data.get("race"):
+            Path("cookie").write_text("another-change")
+        return MockIndex([(offsets, name) for name, offsets in data["index"].items()])
+
+def rpm_database():
+    return MockDatabase()
+'''
+
 FAKE_RPM = r'''#!/usr/bin/python3 -I
 from pathlib import Path
 import sys
@@ -778,11 +818,12 @@ dnf() {
       return "${DNF_REBOOT_RC:-0}" ;;
     'upgrade --refresh'|'upgrade --refresh -y'|'upgrade --refresh --releasever='*)
       printf updated > updated
-      printf changed > cookie
+      printf '%s' "${PRE_DOWNLOAD_COOKIE:-changed}" > cookie
       return "${DNF_RC:-0}" ;;
     'check-upgrade --refresh --releasever='*) return "${CHECK_RC:-0}" ;;
     'system-upgrade download --releasever='*)
       if [[ ${DOWNLOAD_RC:-0} != 0 ]]; then echo "signature or dependency error" >&2; return "$DOWNLOAD_RC"; fi
+      if [[ -n ${DOWNLOAD_COOKIE:-} ]]; then printf '%s' "$DOWNLOAD_COOKIE" > cookie; fi
       cat template > offline/offline-transaction-state.toml
       cat payload > offline/transaction.json
       cat signed > "$(<package-path)"
@@ -815,9 +856,10 @@ class UpgradeTests(unittest.TestCase):
         source = SCRIPT.read_text()
         source = source.replace("def fetch(host, path):", FAKE_HTTP + "\ndef fetch(host, path):")
         source = source.replace("dt.datetime.now(dt.timezone.utc).date()", 'date(Path("today").read_text())')
-        source = source.replace("    import rpm\n    ts = rpm.TransactionSet()\n    ts.openDB()\n    value = ts.dbCookie()",
-                                '    value = Path("cookie").read_text()')
+        source = source.replace("def rpm_database():\n    import rpm\n    ts = rpm.TransactionSet()\n"
+                                "    ts.openDB()\n    return ts", FAKE_RPM_DB)
         for path, dest in [("/usr/lib/sysimage/libdnf5/offline", "offline"), ("/var/lib/dnf/offline", "downloads"),
+                           ("/etc/pki/rpm-gpg", "keys"),
                            ("/system-update", "system-update"), ("/etc/system-update", "etc-update"),
                            ("/sys/class/power_supply", "power"), ("/sys/class/dmi/id/chassis_type", "chassis"),
                            ("/var/lib/PackageKit", "packagekit"), ("/var/tmp", "")]:
@@ -855,11 +897,12 @@ class UpgradeTests(unittest.TestCase):
                      eolFrom="2026-12-02" if v < 44 else "2028-01-01") for v in (42, 43, 44, 45)]
         self.write("endoflife.date", json.dumps(dict(result=dict(name="fedora", releases=rows + list(extra)))))
 
-    def transaction(self, version=2, existing=False, cookie="changed", target=45, status="download-complete"):
+    def transaction(self, version=2, existing=False, cookie="changed", target=45, status="download-complete",
+                    installed=44):
         text = f'''[offline-transaction-state]
 state_version = {version}
 status = "{status}"
-system_releasever = "44"
+system_releasever = "{installed}"
 target_releasever = "{target}"
 verb = "system-upgrade download"
 cmd_line = "dnf system-upgrade download --releasever={target}"
@@ -872,7 +915,7 @@ poweroff_after = false
         package_path = "./packages/example.rpm" if version == 1 else str(self.home / "downloads/packages/example.rpm")
         rpm = dict(nevra=f"fedora-release-common-{target}-1.noarch", action="Upgrade", reason="Dependency",
                    repo_id="fedora", package_path=package_path)
-        replaced = dict(nevra="fedora-release-common-44-1.noarch", action="Replaced",
+        replaced = dict(nevra=f"fedora-release-common-{installed}-1.noarch", action="Replaced",
                         reason="Dependency", repo_id="@System")
         # DNF5 5.2.18.0 stored both kinds together. 5.4.10.0 separates them.
         group_path = "./comps/core.xml" if version == 1 else str(self.home / "downloads/comps/groups/core.xml")
@@ -1196,8 +1239,93 @@ release_info() {
             shutil.rmtree(self.home / "offline")
             (self.home / "offline/packages").mkdir(parents=True)
 
+    def key_download(self, version, change="key", target=45):
+        def db_cookie(index):
+            data = bytearray()
+            for name, offsets in index.items():
+                data.extend(name.encode())
+                for offset in offsets:
+                    data.extend(offset.to_bytes(4, sys.byteorder))
+            return hashlib.sha256(data).hexdigest()
+
+        key = self.home / f"keys/RPM-GPG-KEY-fedora-{target}-primary"
+        self.write(key, "-----BEGIN PGP PUBLIC KEY BLOCK-----\n\ndGFyZ2V0\n=AAAA\n-----END PGP PUBLIC KEY BLOCK-----\n")
+        package = dict(filenames=[str(key)], filedigestalgo=8,
+                       filedigests=[hashlib.sha256(key.read_bytes()).hexdigest()])
+        old = dict(arch=None, os=None, pubkeys=["b2xk"])
+        added = dict(arch=None, os=None, pubkeys=["dGFy\nZ2V0\n"])
+        index = {"fedora-gpg-keys": [3], "gpg-pubkey": [4], "kernel": [5, 6]}
+        before = db_cookie(index)
+        index["gpg-pubkey"].append(7)
+        if change == "reinstalled":
+            index["kernel"] = [5, 8]
+        elif change == "removed":
+            index["kernel"] = [5]
+        elif change == "extra":
+            index["another-package"] = [8]
+        elif change == "replaced key":
+            index["gpg-pubkey"] = [7]
+        elif change == "other key":
+            added["pubkeys"] = ["b3RoZXI="]
+        elif change == "ordinary rpm":
+            added.update(arch="noarch", os="linux")
+        elif change == "tampered":
+            self.write(key, key.read_text() + "\n")
+        elif change == "missing":
+            key.unlink()
+        after = db_cookie(index)
+        if change == "incomplete index":
+            index["gpg-pubkey"].append(9)
+        self.write("database", json.dumps(dict(package=package, keys=[[4, old], [7, added]],
+                                               index=index, race=change == "race")))
+        self.transaction(version, cookie=before if change == "stale state" else after,
+                         installed=target - 1, target=target)
+        dnf = "5.2.18.0" if version == 1 else "5.4.10.0"
+        return f"RELEASE={target - 1} VERSION={dnf} PRE_DOWNLOAD_COOKIE={before} DOWNLOAD_COOKIE={after}"
+
+    def test_target_key_only_download_both_formats(self):
+        for version in (1, 2):
+            with self.subTest(version=version):
+                out, err, calls = self.invoke(self.key_download(version), answers="y\ny\ny\n", terminal=True)
+                self.assertIn("Verified the Fedora 45 signing key", err)
+                self.assertIn("scheduled the verified upgrade", out)
+                self.assertTrue(any(c.startswith("rpmkeys ") for c in calls))
+                self.assertTrue((self.home / "approved").exists())
+                (self.home / "system-update").unlink()
+                (self.home / "approved").unlink()
+                shutil.rmtree(self.home / "offline")
+                (self.home / "offline/packages").mkdir(parents=True)
+
+    def test_key_import_never_masks_other_changes(self):
+        for version, change in ((1, "reinstalled"), (2, "removed"), (1, "extra"), (2, "replaced key"),
+                                (1, "other key"), (2, "ordinary rpm"), (1, "tampered"), (2, "missing"),
+                                (1, "incomplete index"), (2, "race"), (2, "stale state")):
+            with self.subTest(version=version, change=change):
+                setup = self.key_download(version, change)
+                out, err, calls = self.invoke(setup, answers="y\ny\ny\n", terminal=True, expected=1)
+                self.assertIn("stale" if change == "stale state" else "Cannot verify RPM database changes", err)
+                self.assertIn("may have changed", err)
+                self.assertNotIn("Installation has not started", out)
+                self.assertFalse(any(c.endswith("offline reboot") or "clean" in c for c in calls))
+                self.assertEqual((self.home / "offline/transaction.json").read_bytes(),
+                                 (self.home / "payload").read_bytes())
+                shutil.rmtree(self.home / "offline")
+                shutil.rmtree(self.home / "downloads")
+                for folder in ("offline", "downloads"):
+                    for subdir in ("packages", "comps"):
+                        (self.home / folder / subdir).mkdir(parents=True)
+
+    def test_key_exception_ends_before_reboot_and_resume(self):
+        self.write("native", "stale")
+        _, err, _ = self.invoke(self.key_download(1), answers="y\ny\ny\n", terminal=True, expected=1)
+        self.assertIn("Verified the Fedora 45 signing key", err)
+        self.assertIn("stale", err)
+        self.assertFalse((self.home / "approved").exists())
+        self.assertIn("without a stored RPM cookie", self.invoke(expected=1)[1])
+
     def test_postpone_and_resume(self):
-        out, _, calls = self.invoke(answers="y\nn\n")
+        out, err, calls = self.invoke(answers="y\nn\n", terminal=True)
+        self.assertNotIn("cannot safely resume", err)
         self.assertIn("postponed", out)
         self.assertNotIn("dnf --setopt=assumeyes=False --setopt=defaultyes=False offline reboot", calls)
         out, _, calls = self.invoke("DF_RC=1", answers="y\ny\n", terminal=True)
@@ -1205,11 +1333,14 @@ release_info() {
         self.assertFalse(any(c.startswith(("repositories", "df ")) or "download --releasever" in c for c in calls))
 
     def test_old_state_cannot_resume(self):
-        self.transaction(1)
-        out, err, _ = self.invoke("VERSION=5.2.18.0", answers="y\n\n")
+        setup = self.key_download(1, target=43)
+        # Approve the expired intermediate release and preparation, then postpone.
+        out, err, _ = self.invoke(setup, answers="y\ny\n\n", terminal=True)
         self.assertIn("postponed", out)
-        self.assertIn("cannot safely resume", err)
-        _, err, calls = self.invoke("VERSION=5.2.18.0", answers="y\n", expected=1)
+        self.assertIn("Verified the Fedora 43 signing key", err)
+        self.assertLess(err.index("cannot safely resume"), err.index("Restart now and install Fedora 43?"))
+        self.assertLess(err.index("manual recovery may be necessary"), err.index("Restart now"))
+        _, err, calls = self.invoke(setup, answers="y\n", expected=1)
         self.assertIn("without a stored RPM cookie", err)
         self.assertNotIn("sudo dnf offline reboot", err)
         self.assertFalse(any("clean" in c or "--releasever=" in c for c in calls))

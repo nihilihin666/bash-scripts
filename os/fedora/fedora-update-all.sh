@@ -47,6 +47,9 @@ availability online and recommend the next release after $SYSTEM_UPGRADE_WAIT_DA
                            Needs Python 3.11+, python3-rpm, rpmkeys, timeout,
                            fwupdmgr, DNF5 needs-restarting and repoquery.
                            Verify both releases, signed RPMs and staged work.
+                           During download, only a verified Fedora target key
+                           import may change the RPM database. Older DNF5
+                           downloads cannot be resumed by a later run.
                            Answer DNF's final terminal prompt with y or n.
                            State and power are rechecked before forwarding y.
                            No Flatpak, Snap or firmware installations.
@@ -831,14 +834,79 @@ def power():
         return
     stop("Battery operation or unknown power source. Connect AC and verify external power before retrying.")
 
-def cookie():
+def rpm_database():
     import rpm
     ts = rpm.TransactionSet()
     ts.openDB()
-    value = ts.dbCookie()
+    return ts
+
+def cookie():
+    value = rpm_database().dbCookie()
     if not isinstance(value, str) or not re.fullmatch(r"[a-zA-Z0-9._:-]+", value):
         stop("Cannot read the RPM database cookie. Check python3-rpm and RPM database health.")
     return value
+
+def target_key_instance(ts, target):
+    import base64
+    # Trust the installed Fedora key package, not the key's name, short ID,
+    # or a file fetched by the upgrade. Check the file against its RPM digest.
+    path = Path("/etc/pki/rpm-gpg") / f"RPM-GPG-KEY-fedora-{target}-primary"
+    package, = ts.dbMatch("name", "fedora-gpg-keys")
+    pos = package["filenames"].index(str(path))
+    algorithm = {8: "sha256", 9: "sha384", 10: "sha512"}[package["filedigestalgo"]]
+    if not stat.S_ISREG(path.lstat().st_mode):
+        stop("Unexpected Fedora key file type. Verify fedora-gpg-keys.")
+    data = path.read_bytes()
+    if hashlib.new(algorithm, data).hexdigest() != package["filedigests"][pos]:
+        stop("Fedora signing key differs from the installed fedora-gpg-keys package.")
+    lines = data.decode("ascii").strip().splitlines()
+    if (lines[0] != "-----BEGIN PGP PUBLIC KEY BLOCK-----" or
+            lines[-1] != "-----END PGP PUBLIC KEY BLOCK-----"):
+        stop("Unrecognized Fedora signing key file. Verify fedora-gpg-keys.")
+    body = lines[lines.index("") + 1:-1]
+    if body[-1].startswith("="):
+        body.pop()  # Optional ASCII armor checksum. The RPM digest covers the whole file.
+    expected = base64.b64decode("".join(body), validate=True)
+    matches = []
+    keys = ts.dbMatch("name", "gpg-pubkey")
+    for header in keys:
+        # RPM key records have no OS or architecture, unlike ordinary RPMs.
+        if header["arch"] is not None or header["os"] is not None or len(header["pubkeys"]) != 1:
+            continue
+        encoded = "".join(header["pubkeys"][0].split())
+        if expected and base64.b64decode(encoded, validate=True) == expected:
+            matches.append(keys.instance())
+    if len(matches) != 1 or matches[0] <= 0:
+        stop(f"Cannot identify a unique Fedora {target} signing key import. Inspect RPM keys and package history.")
+    return matches[0]
+
+def download_cookie(before, target):
+    now = cookie()
+    if now == before:
+        return now
+    # Only here, immediately after a successful download, allow one added
+    # target key. RPM 4.20 and 6 hash name-index bytes and native unsigned
+    # instance numbers (rpmdbCookie). Require an exact match to BOTH native
+    # cookies, omitting only the identified key instance from the old view.
+    import struct
+    ts = rpm_database()
+    added = target_key_instance(ts, target)
+    current, previous = hashlib.sha256(), hashlib.sha256()
+    index = ts.dbIndex("name")
+    for name in index:
+        instances = [offset for offset, _ in index.instances()]
+        original = instances
+        if name == "gpg-pubkey":
+            original = instances.copy()
+            original.remove(added)
+        for digest, offsets in ((current, instances), (previous, original)):
+            if offsets:
+                digest.update(name.encode())
+                digest.update(struct.pack(f"@{len(offsets)}I", *offsets))
+    if current.hexdigest() != now or previous.hexdigest() != before or cookie() != now:
+        stop("RPM database change is not limited to the Fedora signing key. Inspect package history.")
+    print(f"Verified the Fedora {target} signing key as the only RPM database addition.", file=sys.stderr)
+    return now
 
 def unique_fields(pairs):
     result = dict(pairs)
@@ -1152,6 +1220,8 @@ try:
         power()
     elif operation == "cookie":
         print(cookie())
+    elif operation == "download-cookie":
+        print(download_cookie(*args))
     elif operation == "offline":
         print(offline(*args))
     elif operation == "reboot":
@@ -1284,6 +1354,10 @@ prepare_upgrade() {
   UPGRADE_EFFECT="Current packages may have changed and an offline download may remain. No reboot was requested."
   dnf "${options[@]}" system-upgrade download --releasever="$target" ||
     upgrade_error "Download failed, was interrupted or was cancelled. Review DNF diagnostics and inspect offline work." "$?"
+  # Pin the post-download cookie for all remaining checks, including DNF's prompt.
+  before="$(upgrade_check download-cookie "$before" "$target")" ||
+    upgrade_error "Cannot verify RPM database changes during download. Check fedora-gpg-keys, RPM keys and package history. Leave staged work untouched." "$?"
+  [[ -n "$before" ]] || upgrade_error "Empty post-download RPM database cookie. Verify python3-rpm."
   inspect_offline
   [[ "$offline_state" == "prepared "* ]] || upgrade_error "DNF did not stage a verified upgrade. Inspect its output."
 }
@@ -1291,7 +1365,7 @@ prepare_upgrade() {
 postpone_upgrade() {
   echo "Upgrade postponed. The download remains staged."
   if [[ "$offline_state" == "prepared 1 "* ]]; then
-    warn "This older DNF5 stores no RPM database cookie. A later run cannot safely resume it. Inspect sudo dnf offline status and your package history."
+    warn "Inspect sudo dnf offline status and your package history before any manual recovery."
   else
     echo "Rerun --system-upgrade to verify the staged work again."
   fi
@@ -1306,6 +1380,9 @@ offer_offline_reboot() {
   upgrade_check power || upgrade_error "Connect external power before restarting." "$?"
   echo "Fedora $target is downloaded. Installation has not started."
   echo "Save your work. After boot, check cat /etc/fedora-release, test your desktop and applications, then run ordinary updates."
+  if [[ "$prepared" == "prepared 1 "* ]]; then
+    warn "This older DNF5 stores no RPM database cookie. A later run cannot safely resume it. If you postpone now, manual recovery may be necessary."
+  fi
   if ! upgrade_consent "Restart now and install Fedora $target?"; then
     inspect_offline
     [[ "$offline_state" == "$prepared" ]] || upgrade_error "Transaction changed. Inspect offline work before proceeding."
