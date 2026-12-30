@@ -57,7 +57,7 @@ Fedora-specific scripts:
 
 | Script | Purpose | Privileges and changes |
 | --- | --- | --- |
-| [os/fedora/fedora-update-all.sh](os/fedora/fedora-update-all.sh) | Update dnf packages, available Flatpak/Snap installations, and firmware through fwupdmgr. | Root for real updates. Requires at least 10% and 10 GB (10 billion bytes) available on `/`. If either minimum is missed, free space on `/` and rerun. Supports `--dry-run`. Use `--skip-reboot-check` to omit package and firmware restart checks. Some firmware updates require a full shutdown and power-on. The script never restarts the computer automatically. |
+| [os/fedora/fedora-update-all.sh](os/fedora/fedora-update-all.sh) | Update dnf packages, available Flatpak/Snap installations, and firmware through fwupdmgr. | Root for real updates. Requires at least 10% and 10 GB (10 billion bytes) available on `/`. If either minimum is missed, free space on `/` and rerun. Supports `--dry-run`. Use `--skip-reboot-check` to omit package and firmware restart checks. Some firmware updates require a full shutdown and power-on. Ordinary updates never restart the computer. See [interactive one-release upgrades](#fedora-updates-and-major-upgrades) for the separate `--system-upgrade` workflow. |
 | [os/fedora/setup/fedora-setup-01-base.sh](os/fedora/setup/fedora-setup-01-base.sh) | Install base packages, third-party repositories, applications, and shell tools. | Run through sudo from your normal account. Modifies system configuration and the invoking user's environment. Supports `--dry-run`. |
 | [os/fedora/setup/fedora-setup-02-kde-settings.sh](os/fedora/setup/fedora-setup-02-kde-settings.sh) | Configure Fedora KDE Plasma 6 Wayland preferences, including optional drive automount, window/panel settings and Yakuake installation. | Logged-in desktop user, without sudo. Optional Yakuake installation uses sudo. Supports `--dry-run`. |
 | [os/fedora/setup/fedora-setup-02-xfce-settings.sh](os/fedora/setup/fedora-setup-02-xfce-settings.sh) | Configure XFCE preferences, both-Alt keyboard layout switching on X11, and optional panel/background settings. | Logged-in desktop user with sudo available for system changes. Supports `--dry-run`; some keyboard behavior is X11-specific. |
@@ -227,6 +227,116 @@ reported npm bin directory first on PATH before retrying.
 
 Output directories from earlier versions are not moved automatically. Preserve
 needed reports, backups, and undo maps separately.
+
+## Fedora updates and major upgrades
+
+These examples assume a checkout under your home directory. Use the actual path
+if you keep it elsewhere. Both modes are for DNF-based Fedora, including KDE.
+Fedora Atomic desktops need their own update mechanism.
+
+```bash
+sudo bash ~/bash-scripts/os/fedora/fedora-update-all.sh
+bash ~/bash-scripts/os/fedora/fedora-update-all.sh --system-upgrade --dry-run
+sudo bash ~/bash-scripts/os/fedora/fedora-update-all.sh --system-upgrade
+```
+
+**Keep using the first command for regular updates.** It updates DNF packages
+including security fixes, then available system and personal Flatpaks, Snaps and
+firmware. It never requests a restart. Follow the summary, including any full
+shutdown and power-on instructions. `--yes` accepts ordinary updates only.
+`--skip-reboot-check` omits both restart checks. Use `--user-flatpak-dir PATH`
+for an absolute personal Flatpak path when invoking through sudo.
+
+After a completed run, even one with reported failures, a separate check spends
+up to five seconds looking for a new stable release. It contacts
+[Fedora's release list](https://fedoraproject.org/releases.json) and uses
+[endoflife.date](https://endoflife.date/api/v1/products/fedora/) for release and
+support dates. It needs Python 3 and GNU timeout. A lookup failure only adds a
+warning on stderr. It leaves the update result and summary intact. The deadline
+also covers output from child processes. If the lifecycle data shows a newer
+release missing from Fedora's list, the script defers its recommendation and
+blocks preparation until the sources agree.
+
+The recommendation starts **42 calendar days after the next release** (UTC).
+This waiting period is a preference, never a delay to routine updates or a
+stability guarantee. Resolve update failures and restart requirements first.
+The advisory checks release eligibility only. It cannot confirm working mirrors.
+Both dry-runs are local previews without network access or changes.
+
+### Preparing one release
+
+Use `--system-upgrade` explicitly in a terminal. Only `--dry-run` can accompany
+it. Back up important data, close other update tools such as Discover, connect
+laptop AC power and allow uninterrupted time for installation. Real upgrades
+require root, DNF5 with system-upgrade, offline, check-upgrade, JSON repository
+reporting, repoquery and needs-restarting support, Python 3.11+ with
+python3-rpm, rpmkeys, GNU timeout, flock and fwupdmgr with JSON device reporting.
+Missing or inconclusive safety checks stop the upgrade. Check the named tool
+or power source and retry. No dependencies are installed automatically.
+
+1. The script considers only the installed version plus one. It requires a
+   verified stable target. Early upgrades, unknown age and an expired
+   intermediate release each require separate approval. An expired release
+   receives no security fixes and may have lost its mirrors. A further upgrade
+   requires another invocation.
+2. Before preparation, the script requires both 10% and 10 GB (decimal) free
+   on `/` and checks fresh DNF metadata in temporary caches for **both**
+   releases. The Fedora base, updates and all enabled third-party repositories
+   must supply usable packages for the machine's architecture or `noarch`
+   packages. The script checks DNF's release and architecture,
+   looks for native Fedora builds in both official repositories and verifies
+   the target version of `fedora-release-common` in the base repository.
+   It pins the release during the package operations and checks the target
+   again after updating the current release. Empty or fully excluded repositories
+   block preparation. Check connectivity and repository support if a probe fails.
+   The script never disables repositories or rewrites their configuration.
+   If a necessary release has lost its repositories,
+   seek Fedora recovery guidance or plan a backed-up fresh installation.
+3. Confirm preparation to update current DNF packages interactively. If updates
+   remain or a reboot or power cycle becomes necessary, complete that work
+   and rerun the same command. DNF then reviews and downloads one upgrade.
+   Review the transaction and key prompts carefully. The script skips Flatpak,
+   Snap and firmware installation in this mode.
+4. Before offering a restart, the script checks DNF's transaction records,
+   referenced group and environment files, and each downloaded RPM. It uses
+   `rpmkeys` to verify signatures and digests against your system keyring and
+   compares package headers with the planned package names, epochs, versions,
+   releases and architectures. A damaged, unsigned or untrusted package stops
+   the process. Inspect DNF's diagnostics and check your signing keys.
+5. Save your work. Confirm the offline restart separately. DNF then shows the
+   destination and its own English confirmation. Answer `y` or `n` in the
+   terminal. The script forwards approval only after rechecking staged files,
+   the RPM database, power and scheduling conflicts. An unfamiliar prompt
+   stops the request. Keep other updaters closed and power connected throughout.
+   The script lock covers other copies of this script only. DNF offers no
+   atomic way to tie the last checks to scheduling, so a change after the
+   final check is still possible.
+6. Installation runs during restart. After boot, check `cat /etc/fedora-release`,
+   test the desktop and important apps and run the ordinary updater again.
+
+### Postponement and recovery
+
+Declining the restart leaves the download staged. Run `--system-upgrade` again
+to verify it without a second download. Newer DNF5 state includes an RPM
+database cookie that can detect intervening package changes. Ordinary updates
+remain available and can invalidate staged work. Older DNF5 such as 5.2.18.0
+lacks this cookie. The script can compare the RPM database before and after a
+fresh download in one run, but refuses to resume that older state later.
+
+For an interrupted, stale, scheduled or unidentified transaction, inspect
+`sudo dnf offline status`, `/system-update` and `/etc/system-update`. A status
+message alone can miss incomplete work. Check `sudo dnf offline log` and, where
+supported, `sudo dnf offline log --number=-1` for the last offline attempt.
+Review the initiating command, releases and package history with the tool that
+prepared it. Resolve conflicts with that tool or seek Fedora support before
+retrying. The script never cleans or replaces pending work. Current packages
+may already have changed after a failed preparation. A failed reboot request
+can leave a scheduled update. Check before restarting. There is no automatic
+rollback.
+
+Only for a **verified, still-current matching download**, the manual alternative
+`sudo dnf offline reboot` acts on whatever is currently staged and bypasses the
+script's safety checks. Avoid it if anything changed or you are unsure.
 
 ## Fedora setup sequence
 
